@@ -151,13 +151,44 @@ def _get_storage_space():
     except OSError:
         return None
 
+def get_machine_id():
+    """Return a stable per-machine device ID persisted outside synced files.
+
+    First checks ``<data_path>/cache/device_id`` (creating it on first run
+    using a deterministic hardware thumbprint or random UUID so OS upgrades
+    or NIC/MAC changes never turn one machine into a new device).
+    """
+    from ..config import get_config
+
+    id_path = get_config().machine_id_path
+    try:
+        if os.path.exists(id_path):
+            with open(id_path, 'r', encoding='utf-8') as f:
+                existing = f.read().strip()
+            if existing:
+                return existing
+    except OSError:
+        pass
+
+    machine_id = calculate_thumbprint()
+    try:
+        os.makedirs(os.path.dirname(id_path), exist_ok=True)
+        with open(id_path, 'w', encoding='utf-8') as f:
+            f.write(machine_id + '\n')
+    except OSError:
+        pass
+    return machine_id
+
+
 def get_system_info():
     """Get system information for the current device"""
     # Get MAC address
     mac = ':'.join(['{:02x}'.format((uuid.getnode() >> elements) & 0xff)
                    for elements in range(0,2*6,2)][::-1])
 
+    device_id = get_machine_id()
     device_info = {
+        'device_id': device_id,
         'device_name': platform.node(),  # Default to hostname
         'device_type': 'PC',  # Will be updated by user
         'device_model': platform.machine(),
@@ -171,7 +202,7 @@ def get_system_info():
         'os_version': platform.version(),  # OS version
         'os_release': platform.release(),  # OS release (e.g., kernel version on Linux)
         'freedesktop_os_release': _get_linux_os_release(),
-        'thumbprint': calculate_thumbprint()
+        'thumbprint': device_id,
     }
     return device_info
 

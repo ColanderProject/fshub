@@ -109,10 +109,31 @@ class Config:
     def scan_log_dir(self):
         return os.path.join(self.data_path, 'scan_logs')
 
+    @property
+    def hashes_dir(self):
+        return os.path.join(self.data_path, 'hashes')
+
+    @property
+    def groups_dir(self):
+        return os.path.join(self.data_path, 'groups')
+
+    @property
+    def cache_dir(self):
+        return os.path.join(self.data_path, 'cache')
+
+    @property
+    def index_db_path(self):
+        return os.path.join(self.cache_dir, 'index.sqlite3')
+
+    @property
+    def machine_id_path(self):
+        return os.path.join(self.cache_dir, 'device_id')
+
     def ensure_dirs(self):
         """Create every data directory the application relies on."""
         for path in (self.data_path, self.snapshot_dir, self.devices_dir,
-                     self.backup_log_dir, self.scan_log_dir):
+                     self.backup_log_dir, self.scan_log_dir,
+                     self.hashes_dir, self.groups_dir, self.cache_dir):
             os.makedirs(path, exist_ok=True)
 
     def to_dict(self):

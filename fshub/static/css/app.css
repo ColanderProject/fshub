@@ -1,0 +1,88 @@
+/* fshub UI styles */
+
+.path-breadcrumb {
+    background-color: #f8f9fa;
+    padding: 10px 14px;
+    border-radius: 6px;
+    margin-bottom: 14px;
+}
+
+.file-table, .dir-table {
+    margin-bottom: 18px;
+}
+
+.hidden {
+    display: none;
+}
+
+.nav-tabs {
+    margin-bottom: 0;
+}
+
+.tab-content {
+    padding: 20px;
+    border: 1px solid #dee2e6;
+    border-top: none;
+    border-radius: 0 0 6px 6px;
+    background-color: #fff;
+}
+
+.filename-cell {
+    max-width: 280px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.filename-cell:hover {
+    cursor: pointer;
+}
+
+.path-cell {
+    max-width: 360px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.path-cell:hover {
+    cursor: pointer;
+}
+
+.sortable-header {
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+}
+
+.hash-code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.82rem;
+}
+
+.stat-card {
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    padding: 12px 16px;
+    background: #fafafa;
+}
+
+.stat-card .stat-label {
+    font-size: 0.8rem;
+    color: #6c757d;
+}
+
+.stat-card .stat-value {
+    font-size: 1.25rem;
+    font-weight: 600;
+}
+
+pre.script-preview {
+    background: #1e1e1e;
+    color: #e5e7eb;
+    padding: 14px;
+    border-radius: 6px;
+    max-height: 360px;
+    overflow: auto;
+    font-size: 0.84rem;
+}

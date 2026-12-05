@@ -37,6 +37,7 @@ def _counter_snapshot(counters):
         'current_path': counters.get('current_path', ''),
         'scanned_count': counters.get('scanned_count', 0),
         'scanned_size': counters.get('scanned_size', 0),
+        'scanned_dirs': counters.get('scanned_dirs', 0),
         'error_count': counters.get('error_count', len(errors)),
         'errors': errors,
     }
@@ -197,6 +198,21 @@ class ScanRunLog:
         self.close()
         return finish_time
 
+    def cancelled(self, counters):
+        finish_time = _timestamp()
+        self._append(
+            'cancelled',
+            flush=True,
+            counters=_counter_snapshot(counters),
+        )
+        self._write_status(
+            'cancelled',
+            counters,
+            finish_time=finish_time,
+        )
+        self.close()
+        return finish_time
+
     def failed(self, error, counters):
         finish_time = _timestamp()
         self._append(
@@ -290,6 +306,7 @@ def read_scan_status(scan_id):
     if status.get('status') == 'running':
         status['status'] = 'interrupted'
     status['log_available'] = _log_available(_log_path)
+    status.setdefault('live_snapshot', None)
     status['duration'] = scan_duration(
         status.get('start_time'),
         status.get('finish_time'),
