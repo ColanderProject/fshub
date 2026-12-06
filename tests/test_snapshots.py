@@ -3,10 +3,10 @@
 import json
 import os
 
+from fshub import index_db
 from fshub.api.explorer import (
     get_filtered_files,
     load_snapshot_file,
-    loaded_snapshots,
     to_web_path,
 )
 
@@ -29,16 +29,16 @@ def test_windows_totals_roll_up_to_this_pc(config, app):
     write_snapshot(config, 'snapshot_1_3.jsonl.gz', _windows_snapshot())
     assert load_snapshot_file('snapshot_1_3.jsonl.gz')
 
-    data = loaded_snapshots['snapshot_1_3.jsonl.gz']['data']
-    root, drive, users = data
+    meta = index_db.get_snapshot_meta('snapshot_1_3.jsonl.gz')
+    root = index_db.get_dir_record(meta['id'], path='/')
+    drive = index_db.get_dir_record(meta['id'], path='C:\\')
+    users = index_db.get_dir_record(meta['id'], path='C:\\Users')
 
-    assert users['S'] == 3 and users['C'] == 2
-    assert drive['S'] == 103 and drive['C'] == 3
-    # Old snapshots have no cloud state, so every file counts as fully local.
-    assert drive['LS'] == drive['S'] and drive['LC'] == drive['C']
-    # The "/" root must aggregate the drives too.
-    assert root['S'] == 103 and root['C'] == 3
-    assert root['LS'] == root['S'] and root['LC'] == root['C']
+    assert users['total_size'] == 3 and users['total_files'] == 2
+    assert drive['total_size'] == 103 and drive['total_files'] == 3
+    assert drive['local_size'] == drive['total_size'] and drive['local_files'] == drive['total_files']
+    assert root['total_size'] == 103 and root['total_files'] == 3
+    assert root['local_size'] == root['total_size'] and root['local_files'] == root['total_files']
 
 
 def test_windows_paths_are_web_normalized(client, config):
@@ -117,9 +117,9 @@ def test_deep_tree_does_not_hit_recursion_limit(config, app):
     write_snapshot(config, f'snapshot_2_{depth}.jsonl.gz', records)
     assert load_snapshot_file(f'snapshot_2_{depth}.jsonl.gz')
 
-    data = loaded_snapshots[f'snapshot_2_{depth}.jsonl.gz']['data']
-    assert data[0]['C'] == 1
-    assert data[0]['S'] == 7
+    meta = index_db.get_snapshot_meta(f'snapshot_2_{depth}.jsonl.gz')
+    assert meta['file_count'] == 1
+    assert meta['total_size'] == 7
 
 
 def test_index_format_snapshot_is_loadable(config, app, sample_tree):
@@ -130,10 +130,10 @@ def test_index_format_snapshot_is_loadable(config, app, sample_tree):
     assert filename.endswith('_index.jsonl.gz')
 
     assert load_snapshot_file(filename)
-    data = loaded_snapshots[filename]['data']
-    assert data[0]['p'] == str(sample_tree)
-    assert data[0]['C'] == 3
-    assert data[0]['S'] == 60
+    meta = index_db.get_snapshot_meta(filename)
+    assert meta['root_path'] == str(sample_tree)
+    assert meta['file_count'] == 3
+    assert meta['total_size'] == 60
 
 
 def test_filter_in_reaches_files_in_subdirectories(client, scanned_snapshot, sample_tree):
@@ -185,7 +185,7 @@ def test_truncated_index_snapshot_is_rejected(client, config, sample_tree):
 
     from fshub.scanning import run_scan_to_snapshot
 
-    filename = run_scan_to_snapshot(str(sample_tree), use_index=True)['result_file']
+    filename = run_scan_to_snapshot(str(sample_tree), use_index=True, auto_index=False)['result_file']
     data_path = os.path.join(config.snapshot_dir,
                              filename.replace('_index.jsonl.gz', '.bin.gz'))
 
@@ -197,7 +197,7 @@ def test_truncated_index_snapshot_is_rejected(client, config, sample_tree):
     response = client.post('/api/v1/load_snapshot', json={'filename': filename})
 
     assert response.status_code == 400
-    assert filename not in loaded_snapshots
+    assert not index_db.is_snapshot_indexed(filename)
 
 
 def test_corrupt_snapshot_is_a_client_error(client, config):
@@ -223,7 +223,7 @@ def test_non_object_snapshot_record_is_a_client_error(client, config):
 
     response = client.post('/api/v1/load_snapshot', json={'filename': name})
     assert response.status_code == 400
-    assert name not in loaded_snapshots
+    assert not index_db.is_snapshot_indexed(name)
 
 
 def test_malformed_group_records_are_ignored(client, config):
@@ -240,4 +240,65 @@ def test_malformed_group_records_are_ignored(client, config):
 
     response = client.post('/api/v1/load_snapshot', json={'filename': name})
     assert response.status_code == 200
-    assert loaded_snapshots[name]['groups'] == {}
+    meta = index_db.get_snapshot_meta(name)
+    assert index_db.list_group_rules(meta['device_id']) == []
+
+
+def test_load_snapshot_status_reports_progress_and_completion(client, config, monkeypatch):
+    name = 'snapshot_1700000000_3_deadbeef.jsonl.gz'
+    write_snapshot(config, name, _windows_snapshot())
+
+    idle = client.get('/api/v1/load_snapshot/status', query_string={'filename': name})
+    assert idle.status_code == 200
+    assert idle.get_json()['status'] == 'idle'
+
+    assert client.get('/api/v1/load_snapshot/status').status_code == 400
+
+    seen = []
+    real_set = index_db._set_index_progress
+
+    def recording_set(filename, **fields):
+        real_set(filename, **fields)
+        if filename == name:
+            seen.append(dict(index_db.get_index_progress(filename)))
+
+    monkeypatch.setattr(index_db, 'BATCH_SIZE', 1)
+    monkeypatch.setattr(index_db, '_set_index_progress', recording_set)
+
+    response = client.post('/api/v1/load_snapshot', json={'filename': name})
+    assert response.status_code == 200
+
+    stages = [entry['stage'] for entry in seen]
+    assert 'reading' in stages
+    assert 'computing_totals' in stages
+    assert 'indexing' in stages
+    assert stages[-1] == 'completed'
+    assert any(entry['stage'] == 'reading' and entry['loaded_lines'] == 2
+               and entry['total_lines'] == 3 for entry in seen)
+
+    done = client.get('/api/v1/load_snapshot/status', query_string={'filename': name}).get_json()
+    assert done['status'] == 'completed'
+    assert done['progress'] == 100
+    assert done['loaded_lines'] == 3
+    assert done['total_lines'] == 3
+
+    client.post('/api/v1/unload_snapshot', json={'filename': name})
+    after_unload = client.get('/api/v1/load_snapshot/status',
+                              query_string={'filename': name}).get_json()
+    assert after_unload['status'] == 'idle'
+
+
+def test_load_snapshot_status_records_error_on_corrupt_file(client, config):
+    name = 'snapshot_1700000000_5.jsonl.gz'
+    path = os.path.join(config.snapshot_dir, name)
+    with open(path, 'wb') as f:
+        f.write(b'not gzip')
+
+    response = client.post('/api/v1/load_snapshot', json={'filename': name})
+    assert response.status_code == 400
+
+    status = client.get('/api/v1/load_snapshot/status',
+                        query_string={'filename': name}).get_json()
+    assert status['status'] == 'error'
+    assert status['error']
+

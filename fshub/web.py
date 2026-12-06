@@ -8,6 +8,7 @@ is reachable from anything but localhost.
 from flask import Flask, render_template, jsonify
 
 from .config import get_config
+from . import index_db
 
 
 def create_app():
@@ -15,6 +16,8 @@ def create_app():
     app = Flask(__name__)
 
     get_config().ensure_dirs()
+    index_db.init_db()
+    index_db.sync_all_auxiliary_sources()
 
     @app.route('/')
     def index():
@@ -23,6 +26,20 @@ def create_app():
     @app.route('/api/v1/health')
     def health():
         return jsonify({'status': 'ok'})
+
+    @app.errorhandler(Exception)
+    def handle_unexpected_error(error):
+        from werkzeug.exceptions import HTTPException
+        from flask import request
+
+        if isinstance(error, HTTPException):
+            if request.path.startswith('/api/'):
+                return jsonify({'error': error.description or str(error)}), error.code
+            return error
+        if request.path.startswith('/api/'):
+            app.logger.exception('Unhandled API error on %s', request.path)
+            return jsonify({'error': f'{type(error).__name__}: {error}'}), 500
+        raise error
 
     # Import and register API routes
     from .api.devices import device_bp

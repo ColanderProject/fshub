@@ -5,7 +5,7 @@ import os
 import threading
 import time
 
-from flask import Blueprint, jsonify
+from flask import Blueprint, jsonify, request
 
 from ..config import get_config
 from ..utils import UnsafePathError, encode_name_component, get_system_info, safe_join
@@ -191,12 +191,45 @@ def add_device():
     return jsonify({'success': True})
 
 
-@device_bp.route('/api/v1/device/<hostname>/media', methods=['GET'])
-def get_device_media(hostname):
-    """Get media information for a specific device"""
+@device_bp.route('/api/v1/device/<hostname>/media', methods=['GET', 'POST'])
+def device_media(hostname):
+    """Get or update media information for a specific device."""
     try:
         media_path = _device_file(hostname, MEDIA_PREFIX)
     except UnsafePathError as e:
         return jsonify({'error': str(e)}), 400
 
-    return jsonify({'media': _read_jl(media_path)})
+    if request.method == 'GET':
+        return jsonify({'media': _read_jl(media_path)})
+
+    data = json_body()
+    media = data.get('media')
+    if not isinstance(media, list) or not all(isinstance(item, dict) for item in media):
+        return jsonify({'error': 'media must be a list of objects'}), 400
+
+    os.makedirs(get_config().devices_dir, exist_ok=True)
+    with open(media_path, 'w', encoding='utf-8') as f:
+        for item in media:
+            f.write(json.dumps(item) + '\n')
+
+    return jsonify({'success': True, 'media': media})
+
+
+@device_bp.route('/api/v1/media', methods=['GET'])
+def list_all_media():
+    """Return all registered storage media across every host."""
+    devices_dir = get_config().devices_dir
+    try:
+        entries = sorted(os.listdir(devices_dir))
+    except OSError:
+        return jsonify({'media': []})
+
+    items = []
+    for name in entries:
+        if not (name.startswith(MEDIA_PREFIX) and name.endswith(DEVICE_SUFFIX)):
+            continue
+        path = os.path.join(devices_dir, name)
+        for record in _read_jl(path):
+            if isinstance(record, dict):
+                items.append(record)
+    return jsonify({'media': items})

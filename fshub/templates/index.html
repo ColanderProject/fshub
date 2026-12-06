@@ -5,41 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>fshub - File System Hub</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-    <style>
-        .path-breadcrumb {
-            background-color: #f8f9fa;
-            padding: 10px;
-            border-radius: 5px;
-            margin-bottom: 15px;
-        }
-        .file-table, .dir-table {
-            margin-bottom: 20px;
-        }
-        .hidden {
-            display: none;
-        }
-        .nav-tabs {
-            margin-bottom: 20px;
-        }
-        .tab-content {
-            padding: 20px;
-            border: 1px solid #dee2e6;
-            border-top: none;
-            border-radius: 0 0 5px 5px;
-        }
-        .filename-cell {
-            max-width: 200px;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            position: relative;
-        }
-        .filename-cell:hover {
-            cursor: pointer;
-        }
-    </style>
+    <link href="/static/css/app.css" rel="stylesheet">
 </head>
-<body>
+<body class="bg-light">
     <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
         <div class="container-fluid">
             <a class="navbar-brand" href="#">fshub</a>
@@ -49,151 +17,188 @@
         </div>
     </nav>
 
-    <div class="container mt-4">
+    <div class="container-fluid px-4 mt-3 mb-5">
         <ul class="nav nav-tabs" id="mainTabs" role="tablist">
             <li class="nav-item" role="presentation">
-                <button class="nav-link active" id="explorer-tab" data-bs-toggle="tab" data-bs-target="#explorer" type="button" role="tab">File Explorer</button>
+                <button class="nav-link active" id="explorer-tab" data-bs-toggle="tab" data-bs-target="#explorer" type="button" role="tab">Explorer</button>
             </li>
             <li class="nav-item" role="presentation">
                 <button class="nav-link" id="scanner-tab" data-bs-toggle="tab" data-bs-target="#scanner" type="button" role="tab">Scanner</button>
             </li>
             <li class="nav-item" role="presentation">
-                <button class="nav-link" id="devices-tab" data-bs-toggle="tab" data-bs-target="#devices" type="button" role="tab">Devices</button>
+                <button class="nav-link" id="cleanup-tab" data-bs-toggle="tab" data-bs-target="#cleanup" type="button" role="tab">Cleanup &amp; Diff</button>
+            </li>
+            <li class="nav-item" role="presentation">
+                <button class="nav-link" id="hashes-tab" data-bs-toggle="tab" data-bs-target="#hashes" type="button" role="tab">Hashes &amp; Duplicates</button>
             </li>
             <li class="nav-item" role="presentation">
                 <button class="nav-link" id="search-tab" data-bs-toggle="tab" data-bs-target="#search" type="button" role="tab">Search</button>
             </li>
             <li class="nav-item" role="presentation">
+                <button class="nav-link" id="retire-tab" data-bs-toggle="tab" data-bs-target="#retire" type="button" role="tab">Retirement Audit</button>
+            </li>
+            <li class="nav-item" role="presentation">
                 <button class="nav-link" id="backup-tab" data-bs-toggle="tab" data-bs-target="#backup" type="button" role="tab">Backup</button>
             </li>
             <li class="nav-item" role="presentation">
-                <button class="nav-link" id="groups-tab" data-bs-toggle="tab" data-bs-target="#groups" type="button" role="tab">Groups</button>
+                <button class="nav-link" id="groups-tab" data-bs-toggle="tab" data-bs-target="#groups" type="button" role="tab">Groups &amp; Rules</button>
+            </li>
+            <li class="nav-item" role="presentation">
+                <button class="nav-link" id="devices-tab" data-bs-toggle="tab" data-bs-target="#devices" type="button" role="tab">Devices &amp; Media</button>
             </li>
         </ul>
-        
+
         <div class="tab-content" id="mainTabContent">
-            <!-- Explorer Tab -->
+            <!-- ==================== EXPLORER TAB ==================== -->
             <div class="tab-pane fade show active" id="explorer" role="tabpanel">
-                <h3>File Explorer</h3>
-                
                 <div class="mb-3">
-                    <label for="snapshot-select" class="form-label">Select Snapshot:</label>
+                    <label for="snapshot-select" class="form-label fw-semibold">Snapshot (including live scans):</label>
                     <select class="form-select" id="snapshot-select">
                         <option value="">Select a snapshot to show</option>
                     </select>
-                    <button class="btn btn-sm btn-primary mt-1" id="load-snapshot-btn" style="display:none;">Load Selected Snapshot</button>
-                    <button class="btn btn-sm btn-primary mt-1" id="refresh-snapshots">Refresh</button>
+                    <div id="snapshot-status" class="form-text"></div>
+                    <div id="snapshot-load-progress" class="mt-2" style="display:none;">
+                        <div class="progress">
+                            <div class="progress-bar progress-bar-striped progress-bar-animated"
+                                 id="snapshot-load-progress-bar" role="progressbar" style="width: 0%">0%</div>
+                        </div>
+                        <div id="snapshot-load-progress-text" class="small text-muted mt-1"></div>
+                    </div>
+                    <div class="mt-2 d-flex flex-wrap gap-2">
+                        <button class="btn btn-sm btn-primary" id="load-snapshot-btn" style="display:none;">Index / Load Snapshot</button>
+                        <button class="btn btn-sm btn-outline-primary" id="set-active-snapshot-btn" style="display:none;">Mark Active for Device</button>
+                        <button class="btn btn-sm btn-outline-danger" id="unload-snapshot-btn" style="display:none;">Remove from Index</button>
+                        <button class="btn btn-sm btn-outline-secondary" id="refresh-snapshots">Refresh</button>
+                    </div>
                 </div>
-                
-                <div id="explorer-content">
-                    
-                    <div class="mb-3">
-                        <label for="filter-select" class="form-label">Filter Groups (Include):</label>
-                        <select multiple class="form-select" id="filter-select"></select>
-                        <label for="filter-out-select" class="form-label mt-2">Filter Groups (Exclude):</label>
-                        <select multiple class="form-select" id="filter-out-select"></select>
-                        <div class="form-check mt-2">
+
+                <!-- Live scan warning banner -->
+                <div id="live-scan-banner" class="alert alert-warning align-items-center justify-content-between gap-2 py-2" style="display:none;">
+                    <div id="live-scan-banner-text" class="small fw-semibold"></div>
+                    <div class="d-flex align-items-center gap-3 text-nowrap">
+                        <div class="form-check form-switch mb-0">
+                            <input class="form-check-input" type="checkbox" id="live-auto-refresh-check" checked>
+                            <label class="form-check-label small" for="live-auto-refresh-check">Auto-refresh (2s)</label>
+                        </div>
+                        <button class="btn btn-sm btn-danger" id="live-stop-scan-btn">Stop Scan</button>
+                    </div>
+                </div>
+
+                <div class="row g-3 mb-3">
+                    <div class="col-md-4">
+                        <label for="filter-select" class="form-label small mb-1">Filter Groups (Include):</label>
+                        <select multiple size="3" class="form-select form-select-sm" id="filter-select"></select>
+                    </div>
+                    <div class="col-md-4">
+                        <label for="filter-out-select" class="form-label small mb-1">Filter Groups (Exclude):</label>
+                        <select multiple size="3" class="form-select form-select-sm" id="filter-out-select"></select>
+                    </div>
+                    <div class="col-md-4 d-flex flex-column justify-content-center">
+                        <div class="form-check">
                             <input class="form-check-input" type="checkbox" id="use-filter-check">
-                            <label class="form-check-label" for="use-filter-check">Use Filter</label>
+                            <label class="form-check-label small" for="use-filter-check">Use group filter</label>
+                            <button class="btn btn-sm btn-link py-0" id="apply-explorer-filter-btn">Apply</button>
                         </div>
-                        <div class="form-check mt-2">
+                        <div class="form-check">
                             <input class="form-check-input" type="checkbox" id="recursive-calc-check" disabled>
-                            <label class="form-check-label" for="recursive-calc-check">Recalculate sizes & counts based on filter</label>
+                            <label class="form-check-label small" for="recursive-calc-check">Recalculate filtered totals</label>
                         </div>
-                        <div class="form-check mt-2">
-                            <input class="form-check-input" type="checkbox" id="local-only-stats-check">
-                            <label class="form-check-label" for="local-only-stats-check">Count fully local files only</label>
-                            <div class="form-text">Excludes files marked “Not fully local”; sizes remain logical file sizes.</div>
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" id="local-only-stats-check" checked>
+                            <label class="form-check-label small" for="local-only-stats-check">Count fully local files only</label>
+                        </div>
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" id="dedup-hardlinks-check">
+                            <label class="form-check-label small" for="dedup-hardlinks-check">Deduplicate NTFS hardlinks in size</label>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="mb-2">
+                    <button class="btn btn-sm btn-outline-secondary me-1" id="toggle-dirs">Hide Directories</button>
+                    <button class="btn btn-sm btn-outline-secondary" id="toggle-files">Hide Files</button>
+                </div>
+
+                <div class="path-breadcrumb">
+                    <button class="btn btn-sm btn-outline-secondary me-2" id="back-btn" style="display:none;">Back</button>
+                    <span id="current-path">/</span>
+                    <div id="path-stats" class="small text-muted mt-1"></div>
+                </div>
+
+                <div id="dirs-container">
+                    <div class="row g-2 mb-2">
+                        <div class="col-md-6">
+                            <input type="text" class="form-control form-control-sm" id="dirs-filter" placeholder="Filter directories...">
+                        </div>
+                        <div class="col-md-3">
+                            <select class="form-select form-select-sm" id="dirs-sort">
+                                <option value="name">Sort by Name</option>
+                                <option value="size" selected>Sort by Size</option>
+                                <option value="files">Sort by Files</option>
+                                <option value="max_mtime">Sort by Latest Activity</option>
+                                <option value="created">Sort by Created</option>
+                                <option value="modified">Sort by Modified</option>
+                                <option value="accessed">Sort by Accessed</option>
+                            </select>
+                        </div>
+                        <div class="col-md-3">
+                            <select class="form-select form-select-sm" id="dirs-pagesize">
+                                <option value="10">10 per page</option>
+                                <option value="20" selected>20 per page</option>
+                                <option value="50">50 per page</option>
+                                <option value="100">100 per page</option>
+                            </select>
                         </div>
                     </div>
 
-                    <div>
-                        <button class="btn btn-sm btn-outline-secondary mb-2" id="toggle-dirs">Hide Directories</button>
-                        <button class="btn btn-sm btn-outline-secondary mb-2" id="toggle-files">Hide Files</button>
-                    </div>
-
-                    <div class="path-breadcrumb">
-                        <button class="btn btn-sm btn-outline-secondary me-2" id="back-btn" style="display:none;">Back</button>
-                        <span id="current-path">/</span>
-                        <div id="path-stats" class="small text-muted mt-1"></div>
-                    </div>
-
-                    <div id="dirs-container">
-                        <div class="row mb-2">
-                            <div class="col-md-6">
-                                <input type="text" class="form-control" id="dirs-filter" placeholder="Filter directories...">
-                            </div>
-                            <div class="col-md-3">
-                                <select class="form-select" id="dirs-sort">
-                                    <option value="name">Sort by Name</option>
-                                    <option value="size" selected>Sort by Size</option>
-                                    <option value="files">Sort by Files</option>
-                                    <option value="created">Sort by Created</option>
-                                    <option value="modified">Sort by Modified</option>
-                                    <option value="accessed">Sort by Accessed</option>
-                                </select>
-                            </div>
-                            <div class="col-md-3">
-                                <select class="form-select" id="dirs-pagesize">
-                                    <option value="10">10 per page</option>
-                                    <option value="20">20 per page</option>
-                                    <option value="50">50 per page</option>
-                                    <option value="100">100 per page</option>
-                                </select>
-                            </div>
-                        </div>
-
-                        <h5>Directories</h5>
-                        <table class="table table-striped dir-table">
+                    <h6>Directories</h6>
+                    <div class="table-responsive">
+                        <table class="table table-sm table-striped dir-table">
                             <thead>
                                 <tr>
                                     <th class="sortable-header" data-column="name">Name <span class="sort-indicator"></span></th>
-                                    <th class="sortable-header" data-column="size"><span id="dirs-size-heading">Total Size</span> <span class="sort-indicator"></span></th>
-                                    <th class="sortable-header" data-column="files"><span id="dirs-files-heading">Total Files</span> <span class="sort-indicator"></span></th>
+                                    <th class="sortable-header" data-column="size"><span id="dirs-size-heading">Fully Local Size</span> <span class="sort-indicator"></span></th>
+                                    <th class="sortable-header" data-column="files"><span id="dirs-files-heading">Fully Local Files</span> <span class="sort-indicator"></span></th>
+                                    <th class="sortable-header" data-column="max_mtime">Latest Activity <span class="sort-indicator"></span></th>
                                     <th class="sortable-header" data-column="created">Created <span class="sort-indicator"></span></th>
                                     <th class="sortable-header" data-column="modified">Modified <span class="sort-indicator"></span></th>
                                     <th class="sortable-header" data-column="accessed">Accessed <span class="sort-indicator"></span></th>
                                     <th>Groups</th>
                                 </tr>
                             </thead>
-                            <tbody id="dirs-tbody">
-                                <!-- Directory rows will be populated here -->
-                            </tbody>
+                            <tbody id="dirs-tbody"></tbody>
                         </table>
+                    </div>
+                    <nav><ul class="pagination pagination-sm justify-content-center" id="dirs-pagination"></ul></nav>
+                </div>
 
-                        <nav aria-label="Directories pagination">
-                            <ul class="pagination justify-content-center" id="dirs-pagination">
-                                <!-- Directory pagination will be populated here -->
-                            </ul>
-                        </nav>
+                <div id="files-container">
+                    <div class="row g-2 mb-2">
+                        <div class="col-md-6">
+                            <input type="text" class="form-control form-control-sm" id="files-filter" placeholder="Filter files...">
+                        </div>
+                        <div class="col-md-3">
+                            <select class="form-select form-select-sm" id="files-sort">
+                                <option value="name">Sort by Name</option>
+                                <option value="size" selected>Sort by Size</option>
+                                <option value="created">Sort by Created</option>
+                                <option value="modified">Sort by Modified</option>
+                                <option value="accessed">Sort by Accessed</option>
+                            </select>
+                        </div>
+                        <div class="col-md-3">
+                            <select class="form-select form-select-sm" id="files-pagesize">
+                                <option value="10">10 per page</option>
+                                <option value="20" selected>20 per page</option>
+                                <option value="50">50 per page</option>
+                                <option value="100">100 per page</option>
+                            </select>
+                        </div>
                     </div>
 
-                    <div id="files-container">
-                        <div class="row mb-2">
-                            <div class="col-md-6">
-                                <input type="text" class="form-control" id="files-filter" placeholder="Filter files...">
-                            </div>
-                            <div class="col-md-3">
-                                <select class="form-select" id="files-sort">
-                                    <option value="name">Sort by Name</option>
-                                    <option value="size" selected>Sort by Size</option>
-                                    <option value="created">Sort by Created</option>
-                                    <option value="modified">Sort by Modified</option>
-                                    <option value="accessed">Sort by Accessed</option>
-                                </select>
-                            </div>
-                            <div class="col-md-3">
-                                <select class="form-select" id="files-pagesize">
-                                    <option value="10">10 per page</option>
-                                    <option value="20">20 per page</option>
-                                    <option value="50">50 per page</option>
-                                    <option value="100">100 per page</option>
-                                </select>
-                            </div>
-                        </div>
-
-                        <h5>Files</h5>
-                        <table class="table table-striped file-table">
+                    <h6>Files</h6>
+                    <div class="table-responsive">
+                        <table class="table table-sm table-striped file-table">
                             <thead>
                                 <tr>
                                     <th class="sortable-header" data-column="name">Name <span class="sort-indicator"></span></th>
@@ -202,35 +207,43 @@
                                     <th class="sortable-header" data-column="created">Created <span class="sort-indicator"></span></th>
                                     <th class="sortable-header" data-column="modified">Modified <span class="sort-indicator"></span></th>
                                     <th class="sortable-header" data-column="accessed">Accessed <span class="sort-indicator"></span></th>
+                                    <th>SHA-256</th>
                                     <th>Groups</th>
                                 </tr>
                             </thead>
-                            <tbody id="files-tbody">
-                                <!-- File rows will be populated here -->
-                            </tbody>
+                            <tbody id="files-tbody"></tbody>
                         </table>
-
-                        <nav aria-label="Files pagination">
-                            <ul class="pagination justify-content-center" id="files-pagination">
-                                <!-- Files pagination will be populated here -->
-                            </ul>
-                        </nav>
                     </div>
+                    <nav><ul class="pagination pagination-sm justify-content-center" id="files-pagination"></ul></nav>
                 </div>
             </div>
-            
-            <!-- Scanner Tab -->
+
+            <!-- ==================== SCANNER TAB ==================== -->
             <div class="tab-pane fade" id="scanner" role="tabpanel">
-                <h3>Scanner</h3>
-                <div class="mb-3">
-                    <label for="scan-path" class="form-label">Path to scan:</label>
-                    <input type="text" class="form-control" id="scan-path" placeholder="/path/to/scan">
-                    <button class="btn btn-primary mt-2" id="start-scan">Start Scan</button>
+                <h4>Scanner (Breadth-First, Live Browsing)</h4>
+                <div class="row g-3 mb-4">
+                    <div class="col-md-5">
+                        <label for="scan-path" class="form-label">Path to scan (use <code>/</code> on Windows for all drives):</label>
+                        <input type="text" class="form-control" id="scan-path" placeholder="C:\ or /">
+                        <label for="scan-media-select" class="form-label mt-2">Tag with Storage Media (optional):</label>
+                        <select class="form-select" id="scan-media-select">
+                            <option value="">(Internal / default storage)</option>
+                        </select>
+                        <div class="form-check mt-2">
+                            <input class="form-check-input" type="checkbox" id="scan-browse-immediately" checked>
+                            <label class="form-check-label" for="scan-browse-immediately">Jump to Explorer immediately to browse live</label>
+                        </div>
+                        <button class="btn btn-primary mt-2" id="start-scan">Start BFS Scan</button>
+                    </div>
+                    <div class="col-md-7">
+                        <label for="scan-skip-paths" class="form-label">Skip paths (one per line, optional):</label>
+                        <textarea class="form-control" id="scan-skip-paths" rows="5" placeholder="C:\Windows\WinSxS&#10;C:\$Recycle.Bin"></textarea>
+                    </div>
                 </div>
-                
-                <div id="scan-tasks" class="mb-4">
-                    <div class="d-flex align-items-center justify-content-between">
-                        <h4>Scan Status</h4>
+
+                <div class="mb-4">
+                    <div class="d-flex align-items-center justify-content-between mb-2">
+                        <h5 class="mb-0">Scan Tasks</h5>
                         <button class="btn btn-sm btn-outline-secondary" id="refresh-scan-tasks">Refresh</button>
                     </div>
                     <div class="table-responsive">
@@ -239,13 +252,13 @@
                                 <tr>
                                     <th>Path</th>
                                     <th>Status</th>
-                                    <th>Files / Size</th>
+                                    <th>Dirs / Files / Size</th>
                                     <th>Errors</th>
                                     <th>Current path</th>
                                     <th>Started</th>
                                     <th>Ended</th>
                                     <th>Duration</th>
-                                    <th>Log</th>
+                                    <th>Actions</th>
                                 </tr>
                             </thead>
                             <tbody id="scan-tasks-tbody"></tbody>
@@ -253,3065 +266,576 @@
                     </div>
                 </div>
 
-                <div id="scan-results">
-                    <h4>Scan Results</h4>
-                    <table class="table">
+                <div>
+                    <h5>Snapshot Files on Disk</h5>
+                    <table class="table table-sm">
                         <thead>
-                            <tr>
-                                <th>Filename</th>
-                                <th>Size</th>
-                                <th>Modified</th>
-                            </tr>
+                            <tr><th>Filename</th><th>Size</th><th>Modified</th></tr>
                         </thead>
-                        <tbody id="scan-results-tbody">
-                            <!-- Scan results will be populated here -->
-                        </tbody>
+                        <tbody id="scan-results-tbody"></tbody>
                     </table>
                 </div>
             </div>
-            
-            <!-- Devices Tab -->
-            <div class="tab-pane fade" id="devices" role="tabpanel">
-                <h3>Device Manager</h3>
-                <div id="devices-content">
-                    <h4>Known Devices</h4>
-                    <table class="table">
-                        <thead>
-                            <tr>
-                                <th>Name</th>
-                                <th>Type</th>
-                                <th>OS</th>
-                                <th>Host</th>
-                                <th>Model</th>
-                                <th>Storage</th>
-                            </tr>
-                        </thead>
-                        <tbody id="devices-tbody">
-                            <!-- Devices will be populated here -->
-                        </tbody>
-                    </table>
 
-                    <h4 class="mt-4">Current Device</h4>
-                    <div id="current-device-info">
-                        <!-- Current device info will be shown here -->
+            <!-- ==================== CLEANUP & DIFF TAB ==================== -->
+            <div class="tab-pane fade" id="cleanup" role="tabpanel">
+                <h4>Disk Cleanup: Largest Files &amp; Stale Directories</h4>
+                <div class="row g-2 align-items-end mb-3">
+                    <div class="col-md-4">
+                        <label class="form-label small">Indexed Snapshot:</label>
+                        <select class="form-select form-select-sm" id="cleanup-snapshot-select"></select>
                     </div>
-
-                    <!-- Form to add current device if unknown -->
-                    <div id="add-device-section" class="mt-4" style="display: none;">
-                        <h4>Add Current Device</h4>
-                        <p class="text-warning">Your device is not in the known devices list. Please add it below:</p>
-
-                        <form id="add-device-form">
-                            <div class="mb-3">
-                                <label for="device-name" class="form-label">Device Name</label>
-                                <input type="text" class="form-control" id="device-name" required>
-                            </div>
-
-                            <div class="mb-3">
-                                <label for="device-type" class="form-label">Device Type</label>
-                                <select class="form-select" id="device-type" required>
-                                    <option value="PC">PC</option>
-                                    <option value="Laptop">Laptop</option>
-                                    <option value="Server">Server</option>
-                                    <option value="Tablet">Tablet</option>
-                                    <option value="Mobile">Mobile</option>
-                                    <option value="Other">Other</option>
-                                </select>
-                            </div>
-
-                            <div class="mb-3">
-                                <label for="device-model" class="form-label">Device Model</label>
-                                <input type="text" class="form-control" id="device-model" required>
-                            </div>
-
-                            <div class="mb-3">
-                                <label for="os-name" class="form-label">OS Name</label>
-                                <input type="text" class="form-control" id="os-name" required readonly>
-                            </div>
-
-                            <div class="mb-3">
-                                <label for="os-version" class="form-label">OS Version</label>
-                                <input type="text" class="form-control" id="os-version" required readonly>
-                            </div>
-
-                            <div class="mb-3">
-                                <label for="host-name" class="form-label">Host Name</label>
-                                <input type="text" class="form-control" id="host-name" required readonly>
-                            </div>
-
-                            <div class="mb-3">
-                                <label for="device-ip" class="form-label">IP Address</label>
-                                <input type="text" class="form-control" id="device-ip" required readonly>
-                            </div>
-
-                            <div class="mb-3">
-                                <label for="device-storage" class="form-label">Storage Space</label>
-                                <input type="text" class="form-control" id="device-storage" required readonly>
-                                <div class="form-text" id="device-storage-human"></div>
-                            </div>
-
-                            <button type="submit" class="btn btn-primary">Add Device</button>
-                            <button type="button" class="btn btn-secondary" id="cancel-add-device">Cancel</button>
-                        </form>
+                    <div class="col-md-2">
+                        <label class="form-label small">View:</label>
+                        <select class="form-select form-select-sm" id="cleanup-mode-select">
+                            <option value="files" selected>Largest Files</option>
+                            <option value="dirs">Largest / Stale Dirs</option>
+                        </select>
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small">Min Size (MB):</label>
+                        <input type="number" class="form-control form-control-sm" id="cleanup-min-mb" value="100" min="0">
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small">Extension (files):</label>
+                        <input type="text" class="form-control form-control-sm" id="cleanup-ext" placeholder="e.g. zip, pdb">
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small">Stale &gt; N days (dirs):</label>
+                        <input type="number" class="form-control form-control-sm" id="cleanup-stale-days" value="0" min="0">
+                    </div>
+                    <div class="col-md-5">
+                        <label class="form-label small">Path prefix (optional):</label>
+                        <input type="text" class="form-control form-control-sm" id="cleanup-path-prefix" placeholder="e.g. C:\src">
+                    </div>
+                    <div class="col-md-7 d-flex align-items-center gap-2 flex-wrap">
+                        <div class="form-check mb-0">
+                            <input class="form-check-input" type="checkbox" id="cleanup-local-only" checked>
+                            <label class="form-check-label small" for="cleanup-local-only">Local files only</label>
+                        </div>
+                        <button class="btn btn-sm btn-primary" id="cleanup-run-btn">Analyze</button>
+                        <button class="btn btn-sm btn-outline-danger" id="cleanup-export-script-btn" disabled>Generate Cleanup Script (0)</button>
+                        <button class="btn btn-sm btn-outline-secondary" id="cleanup-clear-sel-btn">Clear Selection</button>
                     </div>
                 </div>
+                <div id="cleanup-results-content" class="mb-2"></div>
+                <nav><ul class="pagination pagination-sm justify-content-center" id="cleanup-pagination"></ul></nav>
+
+                <hr class="my-4">
+                <h4>Snapshot Diff (Growth &amp; Shrinkage)</h4>
+                <div class="row g-2 align-items-end mb-3">
+                    <div class="col-md-4">
+                        <label class="form-label small">Base Snapshot (Older):</label>
+                        <select class="form-select form-select-sm" id="diff-base-select"></select>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label small">Target Snapshot (Newer):</label>
+                        <select class="form-select form-select-sm" id="diff-target-select"></select>
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small">Min Delta (MB):</label>
+                        <input type="number" class="form-control form-control-sm" id="diff-min-mb" value="100" min="0">
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small">Parent path (optional):</label>
+                        <input type="text" class="form-control form-control-sm" id="diff-path-prefix" placeholder="/C:">
+                    </div>
+                    <div class="col-12 d-flex align-items-center gap-3">
+                        <div class="form-check mb-0">
+                            <input class="form-check-input" type="checkbox" id="diff-local-only">
+                            <label class="form-check-label small" for="diff-local-only">Compare local sizes only</label>
+                        </div>
+                        <button class="btn btn-sm btn-primary" id="diff-run-btn">Compare Snapshots</button>
+                    </div>
+                </div>
+                <div id="diff-results-content"></div>
             </div>
-            
-            <!-- Search Tab -->
+
+            <!-- ==================== HASHES & DUPLICATES TAB ==================== -->
+            <div class="tab-pane fade" id="hashes" role="tabpanel">
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <h4 class="mb-0">Persistent Incremental Hashing</h4>
+                    <button class="btn btn-sm btn-outline-secondary" id="hash-refresh-btn">Refresh</button>
+                </div>
+
+                <div class="row g-2 align-items-end mb-3">
+                    <div class="col-md-4">
+                        <label class="form-label small">Indexed Snapshot:</label>
+                        <select class="form-select form-select-sm" id="hash-snapshot-select"></select>
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small">Algorithm:</label>
+                        <select class="form-select form-select-sm" id="hash-algorithm-select">
+                            <option value="sha256" selected>SHA-256</option>
+                            <option value="blake2b">BLAKE2b</option>
+                            <option value="md5">MD5</option>
+                        </select>
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small">Min Size (MB):</label>
+                        <input type="number" class="form-control form-control-sm" id="hash-min-mb" value="1" min="0">
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label small">Subdirectory prefix (optional):</label>
+                        <input type="text" class="form-control form-control-sm" id="hash-path-prefix" placeholder="e.g. C:\Users\me\Documents">
+                    </div>
+                    <div class="col-12 d-flex align-items-center gap-3 flex-wrap">
+                        <div class="form-check mb-0">
+                            <input class="form-check-input" type="checkbox" id="hash-skip-cloud" checked>
+                            <label class="form-check-label small" for="hash-skip-cloud">Skip cloud-only (not_fully_local) files</label>
+                        </div>
+                        <div class="form-check mb-0">
+                            <input class="form-check-input" type="checkbox" id="hash-only-collisions">
+                            <label class="form-check-label small" for="hash-only-collisions">Hash size-collisions only (faster)</label>
+                        </div>
+                        <button class="btn btn-sm btn-primary" id="hash-start-all-btn">Hash Matching Files</button>
+                        <button class="btn btn-sm btn-outline-primary" id="hash-start-dups-btn">Fast Two-Phase Duplicate Scan</button>
+                    </div>
+                </div>
+
+                <h6>Hash Coverage Across Active Devices</h6>
+                <div class="table-responsive mb-3">
+                    <table class="table table-sm">
+                        <thead>
+                            <tr><th>Device / Media</th><th>Active Snapshot</th><th>Hashed Local Files</th><th>Hashed Volume</th><th>Scanned At</th></tr>
+                        </thead>
+                        <tbody id="hash-coverage-tbody"></tbody>
+                    </table>
+                </div>
+
+                <h6>Hash Tasks</h6>
+                <div class="table-responsive mb-4">
+                    <table class="table table-sm align-middle">
+                        <thead>
+                            <tr><th>Task</th><th>Snapshot</th><th>Status</th><th>Progress</th><th>Bytes Read</th><th>Current File</th><th>Action</th></tr>
+                        </thead>
+                        <tbody id="hash-tasks-tbody"></tbody>
+                    </table>
+                </div>
+
+                <hr>
+                <h4>Persisted Duplicate Groups</h4>
+                <div class="row g-2 align-items-end mb-3">
+                    <div class="col-md-3">
+                        <label class="form-label small">Scope:</label>
+                        <select class="form-select form-select-sm" id="dup-scope-select">
+                            <option value="all" selected>All Active Devices (Cross-Device)</option>
+                            <option value="snapshot">Single Snapshot</option>
+                        </select>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label small">Snapshot (if Single Snapshot):</label>
+                        <select class="form-select form-select-sm" id="dup-snapshot-select"></select>
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small">Min Size (MB):</label>
+                        <input type="number" class="form-control form-control-sm" id="dup-min-mb" value="1" min="0">
+                    </div>
+                    <div class="col-md-3 d-flex gap-2">
+                        <button class="btn btn-sm btn-primary" id="dup-load-btn">Find Duplicates</button>
+                        <button class="btn btn-sm btn-outline-danger" id="dup-export-script-btn" disabled>Generate Cleanup Script (0)</button>
+                        <button class="btn btn-sm btn-outline-secondary" id="dup-clear-sel-btn">Clear</button>
+                    </div>
+                </div>
+                <div id="dup-results-content"></div>
+            </div>
+
+            <!-- ==================== SEARCH TAB ==================== -->
             <div class="tab-pane fade" id="search" role="tabpanel">
-                <h3>Search</h3>
-                <div class="mb-3">
-                    <div class="input-group">
-                        <input type="text" class="form-control" id="search-query" placeholder="Enter search term (use 'ends:xxx' or 'starts:xxx' for advanced search)">
-                        <button class="btn btn-primary" id="search-btn">Search</button>
+                <h4>Cross-Device Search</h4>
+                <div class="row g-2 mb-3">
+                    <div class="col-md-5">
+                        <input type="text" class="form-control" id="search-query" placeholder="Name, starts:xxx, ends:xxx, or path:xxx">
                     </div>
-                    <div class="form-check mt-2">
-                        <input class="form-check-input" type="checkbox" id="search-all-snapshots" checked>
-                        <label class="form-check-label" for="search-all-snapshots">Search all loaded snapshots</label>
+                    <div class="col-md-2">
+                        <input type="text" class="form-control" id="search-ext" placeholder="Ext (e.g. pdf)">
+                    </div>
+                    <div class="col-md-2">
+                        <input type="number" class="form-control" id="search-min-mb" placeholder="Min MB" min="0">
+                    </div>
+                    <div class="col-md-3">
+                        <select class="form-select" id="search-device-select">
+                            <option value="">All devices</option>
+                        </select>
+                    </div>
+                    <div class="col-md-6">
+                        <input type="text" class="form-control form-control-sm" id="search-hash" placeholder="Exact SHA-256 hash (optional)">
+                    </div>
+                    <div class="col-md-6 d-flex align-items-center gap-3 flex-wrap">
+                        <div class="form-check mb-0">
+                            <input class="form-check-input" type="checkbox" id="search-all-snapshots" checked>
+                            <label class="form-check-label small" for="search-all-snapshots">All indexed snapshots</label>
+                        </div>
+                        <div class="form-check mb-0">
+                            <input class="form-check-input" type="checkbox" id="search-active-only" checked>
+                            <label class="form-check-label small" for="search-active-only">Active snapshot per device only</label>
+                        </div>
+                        <div class="form-check mb-0">
+                            <input class="form-check-input" type="checkbox" id="search-local-only">
+                            <label class="form-check-label small" for="search-local-only">Local only</label>
+                        </div>
+                        <button class="btn btn-primary btn-sm ms-auto" id="search-btn">Search</button>
                     </div>
                 </div>
-
-                <div id="search-results">
-                    <h4>Search Results</h4>
-                    <div id="search-results-content">
-                        <!-- Search results will be populated here -->
-                    </div>
-                </div>
+                <div id="search-results-content"></div>
             </div>
-            
-            <!-- Backup Tab -->
+
+            <!-- ==================== RETIREMENT AUDIT TAB ==================== -->
+            <div class="tab-pane fade" id="retire" role="tabpanel">
+                <h4>Device Retirement &amp; Replica Safety Audit</h4>
+                <p class="small text-muted">
+                    Compare a device's snapshot against every other active device/media and recorded backup to find
+                    files that exist <strong>nowhere else</strong> and must be backed up before retiring the machine.
+                </p>
+                <div class="row g-2 mb-3">
+                    <div class="col-md-4">
+                        <label class="form-label small">Device Snapshot to Retire / Audit:</label>
+                        <select class="form-select form-select-sm" id="retire-snapshot-select"></select>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label small">Only Include Groups (optional, e.g. important):</label>
+                        <select multiple size="3" class="form-select form-select-sm" id="retire-filter-in-select"></select>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label small">Exclude Groups (optional, e.g. ignore/cache):</label>
+                        <select multiple size="3" class="form-select form-select-sm" id="retire-filter-out-select"></select>
+                    </div>
+                    <div class="col-12">
+                        <button class="btn btn-primary btn-sm" id="retire-analyze-btn">Run Retirement Audit</button>
+                    </div>
+                </div>
+                <div id="retire-results-content"></div>
+            </div>
+
+            <!-- ==================== BACKUP TAB ==================== -->
             <div class="tab-pane fade" id="backup" role="tabpanel">
-                <h3>Backup Manager</h3>
-
-                <div id="backup-filters">
-                    <h4>Filters</h4>
-                    <label for="backup-filter-in-select" class="form-label">Select groups to include:</label>
-                    <select multiple class="form-select" id="backup-filter-in-select"></select>
-                    <label for="backup-filter-out-select" class="form-label mt-2">Select groups to exclude:</label>
-                    <select multiple class="form-select" id="backup-filter-out-select"></select>
+                <h4>Backup Manager (Hash-Deduplicated)</h4>
+                <div class="row g-3 mb-3">
+                    <div class="col-md-4">
+                        <label class="form-label small">Source Snapshot:</label>
+                        <select class="form-select form-select-sm" id="backup-snapshot-select"></select>
+                        <div class="form-check mt-2">
+                            <input class="form-check-input" type="checkbox" id="backup-skip-replicas">
+                            <label class="form-check-label small" for="backup-skip-replicas">
+                                Skip files whose SHA-256 already exists on another device or backup
+                            </label>
+                        </div>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label small">Include Groups:</label>
+                        <select multiple size="3" class="form-select form-select-sm" id="backup-filter-in-select"></select>
+                    </div>
+                    <div class="col-md-4">
+                        <label class="form-label small">Exclude Groups:</label>
+                        <select multiple size="3" class="form-select form-select-sm" id="backup-filter-out-select"></select>
+                    </div>
                 </div>
 
-                <div class="mb-3">
-                    <h4>Backup Settings</h4>
-                    <div class="row">
-                        <div class="col-md-6">
-                            <label for="backup-name" class="form-label">Backup Name:</label>
-                            <input type="text" class="form-control" id="backup-name" placeholder="My Backup">
+                <div class="row g-2 mb-3">
+                    <div class="col-md-6">
+                        <label for="backup-name" class="form-label small">Backup Name:</label>
+                        <input type="text" class="form-control form-control-sm" id="backup-name" placeholder="Retire-Laptop-2026">
+                    </div>
+                    <div class="col-md-6">
+                        <label for="backup-target-name" class="form-label small">Backup Target Name (e.g. NAS / USB-4TB):</label>
+                        <input type="text" class="form-control form-control-sm" id="backup-target-name" placeholder="NAS-Archive">
+                    </div>
+                </div>
+
+                <div class="row g-3 mb-3">
+                    <div class="col-md-6">
+                        <div class="card card-body">
+                            <h6>Backup to Split ZIP</h6>
+                            <input type="text" class="form-control form-control-sm mb-2" id="backup-zip-path" placeholder="D:\Backups\Laptop">
+                            <div class="row g-2 mb-2">
+                                <div class="col-6">
+                                    <label class="form-label small">Compress (0-9)</label>
+                                    <input type="number" class="form-control form-control-sm" id="backup-zip-compress" min="0" max="9" value="6">
+                                </div>
+                                <div class="col-6">
+                                    <label class="form-label small">Max Volume (MB)</label>
+                                    <input type="number" class="form-control form-control-sm" id="max-zip-size" min="1" value="100">
+                                </div>
+                            </div>
+                            <button class="btn btn-sm btn-primary" id="dry-run-zip">Preview ZIP Backup</button>
                         </div>
-                        <div class="col-md-6">
-                            <label for="backup-target-name" class="form-label">Backup Target Name:</label>
-                            <input type="text" class="form-control" id="backup-target-name" placeholder="My Computer">
+                    </div>
+                    <div class="col-md-6">
+                        <div class="card card-body">
+                            <h6>Backup to Folder</h6>
+                            <input type="text" class="form-control form-control-sm mb-2" id="backup-folder-path" placeholder="D:\Backups\LaptopMirror">
+                            <button class="btn btn-sm btn-primary mt-auto" id="dry-run-folder">Preview Folder Backup</button>
                         </div>
                     </div>
                 </div>
 
-                <div class="mb-3">
-                    <h4>Backup to ZIP</h4>
-                    <div class="mb-3">
-                        <label for="backup-zip-path" class="form-label">Target folder for the ZIP volumes:</label>
-                        <input type="text" class="form-control" id="backup-zip-path" placeholder="/path/to/folder/">
-                    </div>
-                    <div class="row mb-3">
-                        <div class="col-md-6">
-                            <label for="backup-zip-compress" class="form-label">Compression level (0-9):</label>
-                            <input type="number" class="form-control" id="backup-zip-compress" min="0" max="9" value="6">
-                        </div>
-                        <div class="col-md-6">
-                            <label for="max-zip-size" class="form-label">Max ZIP file size (MB):</label>
-                            <input type="number" class="form-control" id="max-zip-size" min="1" value="100">
-                        </div>
-                    </div>
-                    <button class="btn btn-primary me-2" id="dry-run-zip">Preview ZIP</button>
-                </div>
-
-                <div class="mb-3">
-                    <h4>Backup to Folder</h4>
-                    <div class="mb-3">
-                        <label for="backup-folder-path" class="form-label">Target folder:</label>
-                        <input type="text" class="form-control" id="backup-folder-path" placeholder="/path/to/backup/folder">
-                    </div>
-                    <button class="btn btn-primary me-2" id="dry-run-folder">Preview Folder</button>
-                </div>
-
-                <div id="backup-preview" class="mb-3" style="display: none;">
-                    <h4>Files to Backup</h4>
-                    <div class="row mb-3">
-                        <div class="col-md-6">
-                            <input type="text" class="form-control" id="preview-filter" placeholder="Filter files by name/path...">
-                        </div>
+                <div id="backup-preview" class="mb-3" style="display:none;">
+                    <h5>Backup Preview</h5>
+                    <div id="backup-preview-summary" class="alert alert-info py-2 small"></div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-md-6"><input type="text" class="form-control form-control-sm" id="preview-filter" placeholder="Filter preview..."></div>
                         <div class="col-md-3">
-                            <select class="form-select" id="preview-sort">
-                                <option value="name">Sort by Name</option>
+                            <select class="form-select form-select-sm" id="preview-sort">
                                 <option value="size">Sort by Size</option>
+                                <option value="name">Sort by Name</option>
                             </select>
                         </div>
                         <div class="col-md-3">
-                            <select class="form-select" id="preview-pagesize">
-                                <option value="10">10 per page</option>
-                                <option value="20">20 per page</option>
-                                <option value="50" selected>50 per page</option>
-                                <option value="100">100 per page</option>
+                            <select class="form-select form-select-sm" id="preview-pagesize">
+                                <option value="20">20 / page</option>
+                                <option value="50" selected>50 / page</option>
+                                <option value="100">100 / page</option>
                             </select>
                         </div>
                     </div>
                     <div class="table-responsive">
-                        <table class="table table-striped">
-                            <thead>
-                                <tr>
-                                    <th>File Name</th>
-                                    <th>Path</th>
-                                    <th>Size</th>
-                                </tr>
-                            </thead>
-                            <tbody id="preview-tbody">
-                                <!-- Files will be populated here -->
-                            </tbody>
+                        <table class="table table-sm table-striped">
+                            <thead><tr><th>Name</th><th>Path</th><th>Size</th></tr></thead>
+                            <tbody id="preview-tbody"></tbody>
                         </table>
                     </div>
-                    <nav aria-label="Preview pagination">
-                        <ul class="pagination justify-content-center" id="preview-pagination">
-                            <!-- Pagination will be populated here -->
-                        </ul>
-                    </nav>
-                    <div class="d-grid gap-2 d-md-flex justify-content-md-end mt-3">
-                        <button class="btn btn-success" id="confirm-backup">Confirm and Start Backup</button>
-                        <button class="btn btn-secondary" id="cancel-preview">Cancel</button>
+                    <nav><ul class="pagination pagination-sm justify-content-center" id="preview-pagination"></ul></nav>
+                    <div class="d-flex justify-content-end gap-2 mt-2">
+                        <button class="btn btn-sm btn-success" id="confirm-backup">Confirm and Start Backup</button>
+                        <button class="btn btn-sm btn-secondary" id="cancel-preview">Cancel</button>
                     </div>
                 </div>
 
-                <div id="backup-progress" class="mb-3" style="display: none;">
-                    <h4>Backup Progress</h4>
+                <div id="backup-progress" class="mb-4" style="display:none;">
+                    <h5>Backup Progress</h5>
                     <div class="progress mb-2">
                         <div class="progress-bar" id="backup-progress-bar" role="progressbar" style="width: 0%"></div>
                     </div>
-                    <div class="row">
-                        <div class="col-md-6">
-                            <p>Status: <span id="backup-status">Starting...</span></p>
-                        </div>
-                        <div class="col-md-6 text-end">
-                            <p>Files: <span id="backup-progress-text">0/0</span></p>
-                        </div>
+                    <div class="d-flex justify-content-between small">
+                        <span>Status: <strong id="backup-status">Starting...</strong></span>
+                        <span>Files: <strong id="backup-progress-text">0/0</strong></span>
                     </div>
-                    <div class="current-file">
-                        <p>Current file: <span id="current-file">None</span></p>
-                    </div>
-                    <button class="btn btn-danger" id="stop-backup">Stop Backup</button>
+                    <div class="small text-muted mb-2">Current file: <span id="current-file">None</span></div>
+                    <button class="btn btn-sm btn-danger" id="stop-backup">Stop Backup</button>
                 </div>
 
+                <hr>
+                <h5>Backup History</h5>
+                <div class="table-responsive">
+                    <table class="table table-sm">
+                        <thead>
+                            <tr><th>Time</th><th>Target / Name</th><th>Type</th><th>Destination</th><th>Result</th><th>Volume</th><th>Snapshot</th></tr>
+                        </thead>
+                        <tbody id="backup-history-tbody"></tbody>
+                    </table>
+                </div>
             </div>
-            
-            <!-- Groups Tab -->
+
+            <!-- ==================== GROUPS & RULES TAB ==================== -->
             <div class="tab-pane fade" id="groups" role="tabpanel">
-                <h3>Group Management</h3>
+                <h4>Device Groups &amp; Path / Glob Rules</h4>
+                <p class="small text-muted">
+                    Groups belong to the current snapshot's <strong>device</strong>, so taking a new snapshot automatically
+                    inherits every rule (exact files, directories, and glob patterns like <code>**/node_modules</code> or <code>*.tmp</code>).
+                </p>
+
+                <div class="row g-2 mb-3 align-items-end">
+                    <div class="col-md-3">
+                        <label class="form-label small">Group Name:</label>
+                        <input type="text" class="form-control form-control-sm" id="rule-group-name" placeholder="e.g. ignore, important">
+                    </div>
+                    <div class="col-md-2">
+                        <label class="form-label small">Rule Type:</label>
+                        <select class="form-select form-select-sm" id="rule-type-select">
+                            <option value="glob" selected>Glob pattern</option>
+                            <option value="dir">Directory</option>
+                            <option value="file">File</option>
+                        </select>
+                    </div>
+                    <div class="col-md-5">
+                        <label class="form-label small">Pattern or Path:</label>
+                        <input type="text" class="form-control form-control-sm" id="rule-pattern-input" placeholder="**/node_modules  or  C:\packagecache">
+                    </div>
+                    <div class="col-md-2">
+                        <button class="btn btn-sm btn-primary w-100" id="add-rule-btn">Add Rule</button>
+                    </div>
+                </div>
+
                 <div class="mb-3">
-                    <div class="input-group">
-                        <input type="text" class="form-control" id="new-group-name" placeholder="New group name">
-                        <button class="btn btn-primary" id="create-group">Create Group</button>
+                    <label class="form-label small">Quick-action buttons in Explorer:</label>
+                    <div class="input-group input-group-sm" style="max-width: 360px;">
+                        <input type="text" class="form-control" id="new-group-name" placeholder="Quick-action group name">
+                        <button class="btn btn-outline-primary" id="create-group">Add Quick Button</button>
                     </div>
+                    <div id="default-groups-content" class="mt-2"></div>
                 </div>
-                
-                <div id="groups-list">
-                    <h4>Available Groups</h4>
-                    <div id="groups-list-content">
-                        <!-- Groups will be listed here -->
+
+                <h6>Device Groups</h6>
+                <div id="groups-list-content"></div>
+            </div>
+
+            <!-- ==================== DEVICES & MEDIA TAB ==================== -->
+            <div class="tab-pane fade" id="devices" role="tabpanel">
+                <h4>Known Devices</h4>
+                <div class="table-responsive mb-4">
+                    <table class="table table-sm">
+                        <thead>
+                            <tr><th>Name</th><th>Type</th><th>OS</th><th>Host</th><th>Model</th><th>Storage</th></tr>
+                        </thead>
+                        <tbody id="devices-tbody"></tbody>
+                    </table>
+                </div>
+
+                <div class="row g-4">
+                    <div class="col-md-6">
+                        <h5>Current Device</h5>
+                        <div id="current-device-info" class="mb-3"></div>
+                        <div id="add-device-section" style="display:none;">
+                            <h6>Register Current Device</h6>
+                            <form id="add-device-form">
+                                <div class="mb-2"><label class="form-label small">Device Name</label><input type="text" class="form-control form-control-sm" id="device-name" required></div>
+                                <div class="mb-2">
+                                    <label class="form-label small">Device Type</label>
+                                    <select class="form-select form-select-sm" id="device-type" required>
+                                        <option value="PC">PC</option><option value="Laptop">Laptop</option>
+                                        <option value="Server">Server</option><option value="Tablet">Tablet</option>
+                                        <option value="Mobile">Mobile</option><option value="Other">Other</option>
+                                    </select>
+                                </div>
+                                <div class="mb-2"><label class="form-label small">Model</label><input type="text" class="form-control form-control-sm" id="device-model" required></div>
+                                <input type="hidden" id="os-name"><input type="hidden" id="os-version">
+                                <input type="hidden" id="host-name"><input type="hidden" id="device-ip">
+                                <input type="hidden" id="device-storage">
+                                <div class="small text-muted mb-2">Storage: <span id="device-storage-human"></span></div>
+                                <button type="submit" class="btn btn-sm btn-primary">Register Device</button>
+                                <button type="button" class="btn btn-sm btn-secondary" id="cancel-add-device">Cancel</button>
+                            </form>
+                        </div>
                     </div>
-                </div>
-                
-                <div id="groups-default">
-                    <h4 class="mt-4">Default Groups (for quick actions)</h4>
-                    <div id="default-groups-content">
-                        <!-- Default groups will be shown here -->
+
+                    <div class="col-md-6">
+                        <h5>Storage Media (External Disks / USB / NAS)</h5>
+                        <form id="add-media-form" class="row g-2 mb-3">
+                            <div class="col-md-5"><input type="text" class="form-control form-control-sm" id="media-name" placeholder="e.g. WD-Elements-4TB" required></div>
+                            <div class="col-md-3">
+                                <select class="form-select form-select-sm" id="media-type">
+                                    <option value="External HDD">External HDD</option>
+                                    <option value="USB">USB</option>
+                                    <option value="NAS">NAS</option>
+                                    <option value="Internal Disk">Internal Disk</option>
+                                    <option value="Cloud">Cloud</option>
+                                </select>
+                            </div>
+                            <div class="col-md-2"><input type="number" class="form-control form-control-sm" id="media-size-gb" placeholder="GB" min="0"></div>
+                            <div class="col-md-2"><button type="submit" class="btn btn-sm btn-primary w-100">Add</button></div>
+                        </form>
+                        <table class="table table-sm">
+                            <thead><tr><th>Name</th><th>Type</th><th>Host</th><th>Size</th><th>Added</th></tr></thead>
+                            <tbody id="media-tbody"></tbody>
+                        </table>
                     </div>
                 </div>
             </div>
         </div>
     </div>
 
-    <!-- Scan Log Popup -->
+    <!-- ==================== SHARED MODALS ==================== -->
     <div id="scan-log-modal" class="modal fade" tabindex="-1" aria-hidden="true">
         <div class="modal-dialog modal-xl modal-dialog-scrollable">
             <div class="modal-content">
                 <div class="modal-header">
                     <h5 class="modal-title">Scan Log</h5>
-                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
                 <div class="modal-body">
                     <div id="scan-log-id" class="text-muted small mb-2"></div>
-                    <div class="table-responsive">
-                        <table class="table table-sm">
-                            <thead><tr><th>Time</th><th>Event</th><th>Details</th></tr></thead>
-                            <tbody id="scan-log-tbody"></tbody>
-                        </table>
-                    </div>
+                    <table class="table table-sm">
+                        <thead><tr><th>Time</th><th>Event</th><th>Details</th></tr></thead>
+                        <tbody id="scan-log-tbody"></tbody>
+                    </table>
                     <button class="btn btn-sm btn-outline-primary" id="scan-log-more" hidden>Load more</button>
                 </div>
             </div>
         </div>
     </div>
 
-    <!-- Filename Popup -->
+    <div id="group-modal" class="modal fade" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-lg modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="group-modal-title">Group Rules</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <input type="text" class="form-control form-control-sm mb-2" id="group-modal-filter" placeholder="Filter rules...">
+                    <table class="table table-sm table-striped">
+                        <thead><tr><th>Type</th><th>Pattern / Path</th><th>Action</th></tr></thead>
+                        <tbody id="group-modal-tbody"></tbody>
+                    </table>
+                    <nav><ul class="pagination pagination-sm justify-content-center" id="group-modal-pagination"></ul></nav>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="cleanup-script-modal" class="modal fade" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-lg modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">Reviewable Cleanup Script</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="d-flex justify-content-between align-items-center mb-2">
+                        <span id="cleanup-script-summary" class="small text-muted"></span>
+                        <div class="d-flex gap-2">
+                            <select class="form-select form-select-sm" id="cleanup-shell-select" style="width:auto;">
+                                <option value="powershell" selected>PowerShell</option>
+                                <option value="bash">Bash</option>
+                            </select>
+                            <button class="btn btn-sm btn-primary" id="cleanup-script-copy">Copy Script</button>
+                        </div>
+                    </div>
+                    <pre id="cleanup-script-output" class="script-preview"></pre>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="replicas-modal" class="modal fade" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-xl modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title">Known Replicas Across Devices &amp; Backups</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div id="replicas-modal-hash" class="hash-code text-muted mb-2"></div>
+                    <table class="table table-sm table-striped">
+                        <thead><tr><th>Source</th><th>Device / Backup Target</th><th>Path</th><th>Size</th><th>Time</th></tr></thead>
+                        <tbody id="replicas-modal-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <div id="filename-popup" class="modal fade" tabindex="-1" aria-hidden="true">
         <div class="modal-dialog modal-dialog-centered">
             <div class="modal-content">
                 <div class="modal-header">
-                    <h5 class="modal-title">Full Filename</h5>
-                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                    <h5 class="modal-title" id="filename-popup-title">Details</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
                 <div class="modal-body">
-                    <p id="full-filename-text" class="mb-0"></p>
+                    <p id="full-filename-text" class="mb-0 text-break"></p>
                 </div>
             </div>
         </div>
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
-    <script>
-        // Global variables
-        let currentSnapshot = null;
-        let currentPath = '/';
-        let currentPathStats = null;
-        let pathHistory = [];  // Stack for path navigation history
-        let dirsVisible = true;
-        let filesVisible = true;
-        let defaultGroups = [];
-        let allSnapshots = [];
-        let allGroups = [];
-        let currentGroupData = null; // Cache for current group items
-        let currentPage = 1;
-        let itemsPerPage = 10;
-        let backupPreviewData = null; // Cache for backup preview files
-        let backupPreviewCurrentPage = 1;
-        let backupPreviewItemsPerPage = 50;
-        let backupTaskId = null; // Current backup task ID
-        let backupInterval = null; // Interval for checking backup progress
-        let backupType = null; // Current backup type (zip or folder)
-        let onboardingShown = false; // Whether we already jumped to the devices tab
-        let scanPollInterval = null; // Poll while the Scanner tab is visible
-        let currentScanLogId = null;
-        let scanLogCursor = 0;
-        let scanLogGeneration = 0;
-        
-        // Initialize the app
-        document.addEventListener('DOMContentLoaded', function() {
-            // Setup event listeners
-            document.getElementById('refresh-snapshots').addEventListener('click', loadSnapshots);
-            document.getElementById('snapshot-select').addEventListener('change', handleSnapshotChange);
-            document.getElementById('load-snapshot-btn').addEventListener('click', loadSelectedSnapshot);
-            document.getElementById('back-btn').addEventListener('click', goBack);
-            document.getElementById('toggle-dirs').addEventListener('click', toggleDirs);
-            document.getElementById('toggle-files').addEventListener('click', toggleFiles);
-            document.getElementById('start-scan').addEventListener('click', startScan);
-            document.getElementById('local-only-stats-check').addEventListener('change', () => {
-                updateLocalStatsDisplay();
-                sortDirectories(dirsSortColumn, true);
-            });
-            document.getElementById('scan-log-more').addEventListener('click', () => loadScanLogPage());
-            document.getElementById('scan-log-modal').addEventListener('hidden.bs.modal', () => {
-                scanLogGeneration++;
-                currentScanLogId = null;
-                setScanLogPager(false);
-            });
-            document.getElementById('refresh-scan-tasks').addEventListener('click', () => {
-                loadScanTasks();
-                loadScanResults();
-            });
-            document.getElementById('scanner-tab').addEventListener('shown.bs.tab', startScanPolling);
-            document.getElementById('scanner-tab').addEventListener('hidden.bs.tab', stopScanPolling);
-            document.getElementById('search-btn').addEventListener('click', performSearch);
-            // document.getElementById('create-zip-backup').addEventListener('click', createZipBackup);
-            // document.getElementById('create-folder-backup').addEventListener('click', createFolderBackup);
-            document.getElementById('create-group').addEventListener('click', createGroup);
-
-            // Add event listeners for dry run buttons
-            document.getElementById('dry-run-zip').addEventListener('click', () => performDryRun('zip'));
-            document.getElementById('dry-run-folder').addEventListener('click', () => performDryRun('folder'));
-
-            // Add event listeners for preview controls
-            document.getElementById('preview-filter').addEventListener('input', renderPreviewTable);
-            document.getElementById('preview-sort').addEventListener('change', renderPreviewTable);
-            document.getElementById('preview-pagesize').addEventListener('change', function() {
-                itemsPerPage = parseInt(this.value);
-                currentPage = 1; // Reset to first page
-                renderPreviewTable();
-            });
-
-            // Add event listeners for preview actions
-            document.getElementById('confirm-backup').addEventListener('click', confirmAndStartBackup);
-            document.getElementById('cancel-preview').addEventListener('click', cancelPreview);
-            document.getElementById('stop-backup').addEventListener('click', stopBackup);
-
-            // Add event listener to groups tab to load groups when clicked
-            document.getElementById('groups-tab').addEventListener('shown.bs.tab', function (event) {
-                if (currentSnapshot) {
-                    loadGroups(currentSnapshot);
-                }
-            });
-
-            // Add event listener for use filter checkbox to enable recursive calc checkbox
-            document.getElementById('use-filter-check').addEventListener('change', function() {
-                const recursiveCalcCheck = document.getElementById('recursive-calc-check');
-                recursiveCalcCheck.disabled = !this.checked;
-                // Reset the recursive calculation checkbox when filter is disabled
-                if (!this.checked) {
-                    recursiveCalcCheck.checked = false;
-                }
-            });
-
-            // Initialize explorer functionality
-            initializeExplorer();
-
-            // Load initial data
-            loadSnapshots();
-            loadDevices();
-        });
-        
-        // Refresh the "current device" indicator in the navbar
-        async function refreshDeviceStatus(data) {
-            const el = document.getElementById('device-status');
-            if (!el) return;
-            if (!data) {
-                el.textContent = '';
-                return;
-            }
-            el.textContent = data.current_device_known
-                ? (data.current_device_info?.device_name || '')
-                : 'Unregistered device';
-        }
-
-        // Replace an element's content with a plain-text error message.
-        // textContent, so an error echoing user input cannot inject markup.
-        function showError(elementId, message) {
-            const el = document.getElementById(elementId);
-            el.textContent = '';
-            const p = document.createElement('p');
-            p.className = 'text-danger';
-            p.textContent = message;
-            el.appendChild(p);
-        }
-
-        // Load available snapshots
-        async function loadSnapshots() {
-            const response = await fetch('/api/v1/snapshots', {
-                method: 'GET',
-                credentials: 'same-origin'
-            });
-
-            const data = await response.json();
-            allSnapshots = data.snapshots;
-
-            const select = document.getElementById('snapshot-select');
-            select.innerHTML = '<option value="">Select a snapshot to show</option>';
-
-            data.snapshots.forEach(snapshot => {
-                const option = document.createElement('option');
-                option.value = snapshot.filename;
-                option.textContent = `${snapshot.filename} (${formatBytes(snapshot.size)})`;
-                if (snapshot.loaded) {
-                    option.textContent += ' [LOADED]';
-                    option.dataset.loaded = 'true';
-                } else {
-                    option.dataset.loaded = 'false';
-                }
-                select.appendChild(option);
-            });
-
-            if (data.snapshots.length > 0) {
-                // Auto-select the first snapshot if none is selected
-                if (!currentSnapshot) {
-                    const firstSnapshot = data.snapshots[0];
-                    currentSnapshot = firstSnapshot.filename;
-                    select.value = currentSnapshot;
-                    if (firstSnapshot.loaded) {
-                        await loadSnapshot(currentSnapshot);
-                    } else {
-                        // Show the load button for unloaded snapshots
-                        document.getElementById('load-snapshot-btn').style.display = 'inline-block';
-                    }
-                }
-            } else {
-                select.innerHTML = '<option value="">No snapshots available</option>';
-            }
-        }
-        
-        // Handle snapshot selection change
-        async function handleSnapshotChange() {
-            const select = document.getElementById('snapshot-select');
-            const selectedValue = select.value;
-            const selectedOption = select.options[select.selectedIndex];
-
-            // Hide the load button initially
-            document.getElementById('load-snapshot-btn').style.display = 'none';
-
-            if (selectedValue && selectedValue !== currentSnapshot) {
-                if (selectedOption && selectedOption.dataset.loaded === 'true') {
-                    // If the snapshot is loaded, set it as current and get the index 0 path
-                    currentSnapshot = selectedValue;
-                    await getFirstPathAndLoad(currentSnapshot);
-                } else if (selectedOption && selectedOption.dataset.loaded === 'false') {
-                    // If the snapshot is not loaded, show the load button
-                    document.getElementById('load-snapshot-btn').style.display = 'inline-block';
-                }
-            } else if (!selectedValue) {
-                // If no snapshot is selected, reset everything
-                currentSnapshot = null;
-                currentPath = '/';
-                document.getElementById('current-path').textContent = '/';
-                document.getElementById('dirs-tbody').innerHTML = '';
-                document.getElementById('files-tbody').innerHTML = '';
-            }
-        }
-        
-        // Load a specific snapshot
-        async function loadSelectedSnapshot() {
-            const select = document.getElementById('snapshot-select');
-            const selectedValue = select.value;
-
-            if (!selectedValue) {
-                alert('Please select a snapshot first');
-                return;
-            }
-
-            const response = await fetch('/api/v1/load_snapshot', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ filename: selectedValue }),
-                credentials: 'same-origin'
-            });
-
-            const data = await response.json();
-
-            if (data.success) {
-                // Update the option to mark it as loaded
-                const options = select.options;
-                for (let i = 0; i < options.length; i++) {
-                    if (options[i].value === selectedValue) {
-                        options[i].dataset.loaded = 'true';
-                        options[i].textContent = options[i].textContent.replace(' [UNLOADED]', ' [LOADED]') + ' [LOADED]';
-                        break;
-                    }
-                }
-
-                // Set current snapshot and get the first path
-                currentSnapshot = selectedValue;
-                await getFirstPathAndLoad(currentSnapshot);
-
-                // Hide the load button
-                document.getElementById('load-snapshot-btn').style.display = 'none';
-            } else {
-                console.error('Failed to load snapshot:', data.error);
-                alert('Failed to load snapshot: ' + data.error);
-            }
-        }
-
-        // Get the first path (index 0) of a snapshot and load it
-        async function getFirstPathAndLoad(snapshot) {
-            // The instruction specifies to use /api/v1/getPath with index=0 to get the base path
-            // This call is to retrieve the first path of the snapshot which may not be "/"
-            const params = new URLSearchParams({
-                snapshot: snapshot,
-                index: 0
-            });
-
-            const response = await fetch(`/api/v1/getPath?${params}`, {
-                method: 'GET',
-                credentials: 'same-origin'
-            });
-
-            const data = await response.json();
-
-            // Handle the response based on what the API returns when called with index
-            if (response.ok) {
-                // The API should return the first path when called with index=0
-                // This might be in various formats depending on backend implementation
-                if (data.path) {
-                    // If API returns a 'path' field
-                    await loadPath(snapshot, data.path);
-                } else if (data.paths && Array.isArray(data.paths) && data.paths.length > 0) {
-                    // If API returns a 'paths' array
-                    await loadPath(snapshot, data.paths[0]);
-                } else if (data.current_path) {
-                    // If API returns the current_path
-                    await loadPath(snapshot, data.current_path);
-                } else {
-                    // Fallback to root if no path is obtained from index=0 call
-                    await loadPath(snapshot, '/');
-                }
-            } else {
-                // If the API call with index fails, fallback to root
-                await loadPath(snapshot, '/');
-            }
-        }
-        
-        // Load path content
-        async function loadPath(snapshot, path) {
-            // Save current path to history before navigating to a new path
-            if (currentPath !== path) {
-                pathHistory.push(currentPath);
-            }
-
-            const filterSelect = document.getElementById('filter-select');
-            const filterOutSelect = document.getElementById('filter-out-select');
-            const useFilterCheck = document.getElementById('use-filter-check');
-
-            let filterIn = [];
-            let filterOut = [];
-
-            if (useFilterCheck.checked) {
-                for (let i = 0; i < filterSelect.options.length; i++) {
-                    if (filterSelect.options[i].selected) {
-                        filterIn.push(filterSelect.options[i].value);
-                    }
-                }
-
-                for (let i = 0; i < filterOutSelect.options.length; i++) {
-                    if (filterOutSelect.options[i].selected) {
-                        filterOut.push(filterOutSelect.options[i].value);
-                    }
-                }
-            }
-
-            const params = new URLSearchParams({
-                snapshot: snapshot,
-                path: path,
-                use_filter: useFilterCheck.checked,
-                recursive_calc: document.getElementById('recursive-calc-check').checked
-            });
-
-            if (filterIn.length > 0) {
-                params.append('filter_in', JSON.stringify(filterIn));
-            }
-
-            if (filterOut.length > 0) {
-                params.append('filter_out', JSON.stringify(filterOut));
-            }
-
-            const response = await fetch(`/api/v1/getPath?${params}`, {
-                method: 'GET',
-                credentials: 'same-origin'
-            });
-
-            const data = await response.json();
-
-            if (response.ok) {
-                currentPath = data.current_path;
-                updateBreadcrumb(currentPath);
-
-                // Store original data for sorting, filtering, and paging
-                originalDirs = [...data.dirs];
-                originalFiles = [...data.files];
-                currentPathStats = data;
-                updateLocalStatsDisplay();
-
-                // Reset pagination
-                currentDirsPage = 1;
-                currentFilesPage = 1;
-
-                // Apply initial sorting (default is size descending)
-                sortDirectories(dirsSortColumn, true);
-                sortFiles(filesSortColumn, true);
-            } else {
-                console.error('Failed to load path:', data.error);
-            }
-        }
-
-        // Update the breadcrumb with clickable path segments
-        function updateBreadcrumb(path) {
-            const pathElement = document.getElementById('current-path');
-            pathElement.innerHTML = ''; // Clear existing content
-
-            // Add back button if there's history
-            const backBtn = document.getElementById('back-btn');
-            if (pathHistory.length > 0) {
-                backBtn.style.display = 'inline-block';
-            } else {
-                backBtn.style.display = 'none';
-            }
-
-            if (path === '/') {
-                // Special case for root path
-                pathElement.textContent = '/';
-                return;
-            }
-
-            // Split the path into segments
-            const segments = path.split('/').filter(segment => segment !== '');
-
-            // Add root link
-            const rootLink = document.createElement('a');
-            rootLink.href = '#';
-            rootLink.textContent = 'root';
-            rootLink.addEventListener('click', (e) => {
-                e.preventDefault();
-                loadPath(currentSnapshot, '/');
-            });
-            pathElement.appendChild(rootLink);
-
-            // Add each segment as a clickable link to navigate to that path
-            segments.forEach((segment, index) => {
-                pathElement.appendChild(document.createTextNode('/'));
-
-                // Create a link for each segment that navigates to the path up to that segment
-                const link = document.createElement('a');
-                link.href = '#';
-                link.textContent = segment;
-                link.style.marginLeft = '5px';
-
-                // Calculate the path up to this segment
-                const pathToSegment = '/' + segments.slice(0, index + 1).join('/');
-                link.addEventListener('click', (e) => {
-                    e.preventDefault();
-                    loadPath(currentSnapshot, pathToSegment);
-                });
-
-                pathElement.appendChild(link);
-            });
-        }
-
-        // Navigate back to the previous path
-        function goBack() {
-            if (pathHistory.length > 0) {
-                const previousPath = pathHistory.pop();
-                loadPath(currentSnapshot, previousPath);
-            }
-        }
-        
-        // Helper function to format timestamp to show only up to seconds (no fractional part)
-        function formatTimestamp(timestamp) {
-            if (!timestamp && timestamp !== 0) {
-                return 'N/A';
-            }
-
-            if (timestamp === 'N/A') {
-                return 'N/A';
-            }
-
-            let date;
-            if (typeof timestamp === 'string') {
-                // Check if it's a string with fractional seconds
-                if (timestamp.includes('.')) {
-                    date = new Date(timestamp);
-                } else if (timestamp.match(/\d{4}-\d{2}-\d{2}.*\d{2}:\d{2}:\d{2}/)) {
-                    // If it matches a date-time pattern but doesn't have fractional seconds, return as is
-                    return timestamp;
-                } else {
-                    // If it's not a date-time format, return as is
-                    return timestamp;
-                }
-            } else if (typeof timestamp === 'number') {
-                // Unix timestamp (number of seconds since epoch)
-                date = new Date(timestamp * 1000);  // Convert seconds to milliseconds
-            } else if (timestamp instanceof Date) {
-                date = timestamp;
-            } else {
-                // Assume it's a timestamp that needs to be formatted
-                date = new Date(timestamp);
-            }
-
-            // Format to show only up to seconds
-            return date.toISOString().slice(0, 19).replace('T', ' ');
-        }
-
-        // Helper to create text cells
-        function createTextCell(text) {
-            const cell = document.createElement('td');
-            cell.textContent = text;
-            return cell;
-        }
-
-        // Function to show the device tab
-        function showDeviceTab() {
-            // Activate the devices tab
-            const deviceTabBtn = document.getElementById('devices-tab');
-            const deviceTabContent = document.getElementById('devices');
-
-            // Deselect all other tabs
-            const allTabBtns = document.querySelectorAll('.nav-link');
-            allTabBtns.forEach(btn => {
-                btn.classList.remove('active');
-            });
-
-            // Deselect all tab contents
-            const allTabContents = document.querySelectorAll('.tab-pane');
-            allTabContents.forEach(content => {
-                content.classList.remove('show', 'active');
-            });
-
-            // Activate the device tab
-            deviceTabBtn.classList.add('active');
-            deviceTabContent.classList.add('show', 'active');
-        }
-
-        // Function to show full filename in popup
-        function showFullFilenamePopup(filename) {
-            document.getElementById('full-filename-text').textContent = filename;
-            const popup = new bootstrap.Modal(document.getElementById('filename-popup'));
-            popup.show();
-        }
-
-        // Function to show the form to add the current device
-        function showAddDeviceForm(deviceInfo) {
-            const addDeviceSection = document.getElementById('add-device-section');
-            const deviceNameInput = document.getElementById('device-name');
-            const deviceTypeSelect = document.getElementById('device-type');
-            const deviceModelInput = document.getElementById('device-model');
-            const hostNameInput = document.getElementById('host-name');
-            const deviceIpInput = document.getElementById('device-ip');
-            const deviceStorageInput = document.getElementById('device-storage');
-
-            // Populate the form with current device info
-            deviceNameInput.value = deviceInfo.device_name;
-            deviceModelInput.value = deviceInfo.device_model;
-            document.getElementById('os-name').value = deviceInfo.os_name;
-            document.getElementById('os-version').value = deviceInfo.os_version;
-            hostNameInput.value = deviceInfo.host_name;
-            deviceIpInput.value = deviceInfo.ip_addr;
-            deviceStorageInput.value = deviceInfo.storage_space;
-            document.getElementById('device-storage-human').textContent = formatBytes(deviceInfo.storage_space);
-
-            // Show the form
-            addDeviceSection.style.display = 'block';
-
-            // Set up form submission
-            document.getElementById('add-device-form').onsubmit = addDevice;
-            document.getElementById('cancel-add-device').onclick = function() {
-                addDeviceSection.style.display = 'none';
-            };
-        }
-
-        // Function to add a device via API
-        async function addDevice(event) {
-            event.preventDefault(); // Prevent the default form submission
-
-            const deviceName = document.getElementById('device-name').value;
-            const deviceType = document.getElementById('device-type').value;
-            const deviceModel = document.getElementById('device-model').value;
-            const hostName = document.getElementById('host-name').value;
-            const deviceIp = document.getElementById('device-ip').value;
-            const deviceStorage = parseInt(document.getElementById('device-storage').value);
-
-            // Get the current device info for additional fields
-            const response = await fetch('/api/v1/devices', {
-                method: 'GET',
-                credentials: 'same-origin'
-            });
-
-            if (!response.ok) {
-                alert('Failed to get current device info');
-                return;
-            }
-
-            const data = await response.json();
-            const currentDeviceInfo = data.current_device_info;
-
-            // Create device object to send to API
-            const deviceData = {
-                device_name: deviceName,
-                device_type: deviceType,
-                device_model: deviceModel,
-                os_name: currentDeviceInfo.os_name,
-                os_version: currentDeviceInfo.os_version,
-                os_release: currentDeviceInfo.os_release,
-                host_name: hostName,
-                cpu_model: currentDeviceInfo.cpu_model,
-                memory_size: currentDeviceInfo.memory_size,
-                storage_space: deviceStorage,
-                ip_addr: deviceIp,
-                mac_addr: currentDeviceInfo.mac_addr,
-                thumbprint: currentDeviceInfo.thumbprint,
-                freedesktop_os_release: currentDeviceInfo.freedesktop_os_release
-            };
-
-            try {
-                const response = await fetch('/api/v1/devices', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify(deviceData),
-                    credentials: 'same-origin'
-                });
-
-                const result = await response.json();
-
-                if (response.ok && result.success) {
-                    alert('Device added successfully!');
-                    // Hide the form
-                    document.getElementById('add-device-section').style.display = 'none';
-                    // Refresh the device list
-                    await loadDevices();
-                } else {
-                    alert('Failed to add device: ' + (result.error || 'Unknown error'));
-                }
-            } catch (error) {
-                console.error('Error adding device:', error);
-                alert('Error adding device: ' + error.message);
-            }
-        }
-        
-        // Toggle directories visibility
-        function toggleDirs() {
-            const container = document.getElementById('dirs-container');
-            dirsVisible = !dirsVisible;
-            
-            if (dirsVisible) {
-                container.classList.remove('hidden');
-                document.getElementById('toggle-dirs').textContent = 'Hide Directories';
-            } else {
-                container.classList.add('hidden');
-                document.getElementById('toggle-dirs').textContent = 'Show Directories';
-            }
-        }
-        
-        // Toggle files visibility
-        function toggleFiles() {
-            const container = document.getElementById('files-container');
-            filesVisible = !filesVisible;
-            
-            if (filesVisible) {
-                container.classList.remove('hidden');
-                document.getElementById('toggle-files').textContent = 'Hide Files';
-            } else {
-                container.classList.add('hidden');
-                document.getElementById('toggle-files').textContent = 'Show Files';
-            }
-        }
-        
-        // Start a scan
-        async function startScan() {
-            const scanPath = document.getElementById('scan-path').value;
-            
-            if (!scanPath) {
-                alert('Please enter a path to scan');
-                return;
-            }
-            
-            const response = await fetch('/api/v1/scan', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ path: scanPath }),
-                credentials: 'same-origin'
-            });
-            
-            const data = await response.json();
-            
-            if (response.ok) {
-                alert(`Scan started with ID: ${data.scan_id}`);
-                startScanPolling();
-            } else {
-                alert('Scan failed: ' + data.error);
-            }
-        }
-        
-        async function startScanPolling() {
-            stopScanPolling();
-            const hasRunningScan = await loadScanTasks();
-            loadScanResults();
-            if (hasRunningScan) {
-                scanPollInterval = setInterval(async () => {
-                    const stillRunning = await loadScanTasks();
-                    if (!stillRunning) {
-                        loadScanResults();
-                        stopScanPolling();
-                    }
-                }, 3000);
-            }
-        }
-
-        function stopScanPolling() {
-            if (scanPollInterval) {
-                clearInterval(scanPollInterval);
-                scanPollInterval = null;
-            }
-        }
-
-        function scanStatusBadge(status) {
-            const classes = {
-                running: 'text-bg-primary',
-                completed: 'text-bg-success',
-                completed_with_errors: 'text-bg-warning',
-                error: 'text-bg-danger',
-                interrupted: 'text-bg-warning'
-            };
-            const badge = document.createElement('span');
-            badge.className = `badge ${classes[status] || 'text-bg-secondary'}`;
-            badge.textContent = status;
-            return badge;
-        }
-
-        // Load live and persisted scan tasks. Persisted entries remain visible
-        // after the web process is restarted.
-        async function loadScanTasks() {
-            const response = await fetch('/api/v1/scan-tasks', {
-                method: 'GET',
-                credentials: 'same-origin'
-            });
-            if (!response.ok) return false;
-
-            const data = await response.json();
-            const tbody = document.getElementById('scan-tasks-tbody');
-            tbody.innerHTML = '';
-
-            data.scans.forEach(scan => {
-                const counters = scan.counters || {};
-                const row = document.createElement('tr');
-
-                const pathCell = document.createElement('td');
-                pathCell.className = 'filename-cell';
-                pathCell.textContent = scan.path || '';
-                pathCell.title = scan.path || '';
-                row.appendChild(pathCell);
-
-                const statusCell = document.createElement('td');
-                statusCell.appendChild(scanStatusBadge(scan.status));
-                if (scan.error) statusCell.title = scan.error;
-                row.appendChild(statusCell);
-
-                const progressCell = document.createElement('td');
-                progressCell.textContent = `${counters.scanned_count || 0} / ${formatBytes(counters.scanned_size || 0)}`;
-                row.appendChild(progressCell);
-
-                const errorsCell = document.createElement('td');
-                errorsCell.textContent = String(counters.error_count ?? (counters.errors || []).length);
-                row.appendChild(errorsCell);
-
-                const currentCell = document.createElement('td');
-                currentCell.className = 'filename-cell';
-                currentCell.textContent = counters.current_path || '';
-                currentCell.title = counters.current_path || '';
-                row.appendChild(currentCell);
-
-                const startedCell = document.createElement('td');
-                startedCell.textContent = scan.start_time ? formatTimestamp(scan.start_time) : '';
-                row.appendChild(startedCell);
-
-                const endedCell = document.createElement('td');
-                endedCell.textContent = scan.finish_time ? formatTimestamp(scan.finish_time) : '';
-                row.appendChild(endedCell);
-
-                const durationCell = document.createElement('td');
-                durationCell.textContent = formatDuration(scanDurationSeconds(scan));
-                row.appendChild(durationCell);
-
-                const logCell = document.createElement('td');
-                const logButton = document.createElement('button');
-                logButton.className = 'btn btn-sm btn-outline-primary';
-                logButton.textContent = 'View';
-                logButton.disabled = !scan.log_available;
-                logButton.addEventListener('click', () => showScanLog(scan.scan_id));
-                logCell.appendChild(logButton);
-                row.appendChild(logCell);
-
-                tbody.appendChild(row);
-            });
-            return data.scans.some(scan => scan.status === 'running');
-        }
-
-        function scanLogDetails(record) {
-            const counters = record.counters || {};
-            if (record.event === 'started') {
-                return `Path: ${record.path}; skipped: ${(record.skip_paths || []).join(', ') || 'none'}`;
-            }
-            if (record.event === 'scan_error') return record.message || '';
-            if (record.event === 'failed') return record.error || '';
-            if (record.event === 'completed') {
-                return `Snapshot: ${record.result_file}; files: ${counters.scanned_count || 0}; size: ${formatBytes(counters.scanned_size || 0)}; errors: ${counters.error_count || 0}`;
-            }
-            return `Current: ${counters.current_path || ''}; files: ${counters.scanned_count || 0}; size: ${formatBytes(counters.scanned_size || 0)}; errors: ${counters.error_count || 0}`;
-        }
-
-        function setScanLogPager(hasMore) {
-            document.getElementById('scan-log-more').hidden = !hasMore;
-        }
-
-        async function loadScanLogPage(limit = 200, generation = scanLogGeneration) {
-            const scanId = currentScanLogId;
-            const cursor = scanLogCursor;
-            if (!scanId) return false;
-
-            const moreButton = document.getElementById('scan-log-more');
-            moreButton.disabled = true;
-            try {
-                const params = new URLSearchParams({cursor, limit});
-                const response = await fetch(
-                    `/api/v1/scan/${encodeURIComponent(scanId)}/log?${params}`,
-                    {method: 'GET', credentials: 'same-origin'}
-                );
-                const data = await response.json();
-                if (generation !== scanLogGeneration || scanId !== currentScanLogId) {
-                    return false;
-                }
-                if (!response.ok) {
-                    alert('Failed to load scan log: ' + (data.error || 'Unknown error'));
-                    return false;
-                }
-
-                const tbody = document.getElementById('scan-log-tbody');
-                data.records.forEach(record => {
-                    const row = document.createElement('tr');
-                    [formatTimestamp(record.timestamp), record.event, scanLogDetails(record)].forEach(value => {
-                        const cell = document.createElement('td');
-                        cell.textContent = value;
-                        row.appendChild(cell);
-                    });
-                    tbody.appendChild(row);
-                });
-                scanLogCursor = data.next_cursor;
-                setScanLogPager(Boolean(data.has_more));
-                return true;
-            } finally {
-                if (generation === scanLogGeneration) {
-                    moreButton.disabled = false;
-                }
-            }
-        }
-
-        async function showScanLog(scanId) {
-            const generation = ++scanLogGeneration;
-            currentScanLogId = scanId;
-            scanLogCursor = 0;
-            document.getElementById('scan-log-id').textContent = scanId;
-            document.getElementById('scan-log-tbody').innerHTML = '';
-            setScanLogPager(false);
-            if (await loadScanLogPage(200, generation) && generation === scanLogGeneration) {
-                bootstrap.Modal.getOrCreateInstance(
-                    document.getElementById('scan-log-modal')).show();
-            }
-        }
-
-        // Load scan results
-        async function loadScanResults() {
-            const response = await fetch('/api/v1/scans', {
-                method: 'GET',
-                credentials: 'same-origin'
-            });
-            
-            const data = await response.json();
-            
-            const tbody = document.getElementById('scan-results-tbody');
-            tbody.innerHTML = '';
-            
-            data.scan_files.forEach(file => {
-                const row = document.createElement('tr');
-                
-                const nameCell = document.createElement('td');
-                nameCell.className = 'filename-cell';
-                nameCell.textContent = file.filename;
-                nameCell.title = file.filename; // Show full name on hover
-                // Add click handler to show full filename in popup
-                nameCell.addEventListener('click', (e) => {
-                    showFullFilenamePopup(file.filename);
-                });
-                row.appendChild(nameCell);
-                
-                const sizeCell = document.createElement('td');
-                sizeCell.textContent = formatBytes(file.size);
-                row.appendChild(sizeCell);
-                
-                const modCell = document.createElement('td');
-                modCell.textContent = formatTimestamp(file.modified);
-                row.appendChild(modCell);
-                
-                tbody.appendChild(row);
-            });
-        }
-        
-        // Load devices
-        async function loadDevices() {
-            const response = await fetch('/api/v1/devices', {
-                method: 'GET',
-                credentials: 'same-origin'
-            });
-
-            const data = await response.json();
-
-            const tbody = document.getElementById('devices-tbody');
-            tbody.innerHTML = '';
-
-            data.devices.forEach(device => {
-                const row = document.createElement('tr');
-
-                const nameCell = document.createElement('td');
-                nameCell.textContent = device.device_name;
-                row.appendChild(nameCell);
-
-                const typeCell = document.createElement('td');
-                typeCell.textContent = device.device_type;
-                row.appendChild(typeCell);
-
-                const osCell = document.createElement('td');
-                osCell.textContent = `${device.os_name || ''} ${device.os_release || ''}`.trim();
-                row.appendChild(osCell);
-
-                const hostCell = document.createElement('td');
-                hostCell.textContent = device.host_name;
-                row.appendChild(hostCell);
-
-                const modelCell = document.createElement('td');
-                modelCell.textContent = device.device_model;
-                row.appendChild(modelCell);
-
-                const storageCell = document.createElement('td');
-                storageCell.textContent = formatBytes(device.storage_space);
-                row.appendChild(storageCell);
-
-                tbody.appendChild(row);
-            });
-
-            // Show current device info
-            const currentDeviceDiv = document.getElementById('current-device-info');
-            currentDeviceDiv.textContent = '';
-            refreshDeviceStatus(data);
-
-            if (data.current_device_info) {
-                const info = data.current_device_info;
-                const fields = [
-                    ['Name', info.device_name],
-                    ['Type', info.device_type],
-                    ['Model', info.device_model],
-                    ['OS', `${info.os_name || ''} ${info.os_release || ''}`.trim()],
-                    ['Host', info.host_name],
-                    ['IP', info.ip_addr],
-                    ['Storage', formatBytes(info.storage_space)],
-                    ['Known', data.current_device_known ? 'Yes' : 'No'],
-                ];
-
-                // Built with textContent: device records are user-writable data.
-                fields.forEach(([label, value]) => {
-                    const p = document.createElement('p');
-                    const strong = document.createElement('strong');
-                    strong.textContent = `${label}: `;
-                    p.appendChild(strong);
-                    p.appendChild(document.createTextNode(value === undefined || value === null ? '' : String(value)));
-                    currentDeviceDiv.appendChild(p);
-                });
-
-                if (!data.current_device_known) {
-                    const warning = document.createElement('p');
-                    warning.className = 'text-warning';
-                    warning.textContent = 'This device is not in the known devices list. Please add it to the device manager.';
-                    currentDeviceDiv.appendChild(warning);
-                    showAddDeviceForm(info);
-
-                    // Onboarding: jump to the devices tab once per page load.
-                    if (!onboardingShown) {
-                        onboardingShown = true;
-                        showDeviceTab();
-                    }
-                }
-            }
-        }
-        
-        // Perform search
-        async function performSearch() {
-            const query = document.getElementById('search-query').value;
-            const searchAllSnapshots = document.getElementById('search-all-snapshots').checked;
-
-            if (!query) {
-                alert('Please enter a search query');
-                return;
-            }
-
-            try {
-                let snapshots = [];
-                if (!searchAllSnapshots && currentSnapshot) {
-                    snapshots = [currentSnapshot]; // Search in current snapshot only
-                }
-                // If searchAllSnapshots is true, we pass an empty array to search all loaded snapshots
-
-                const response = await fetch('/api/v1/search', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({
-                        query: query,
-                        snapshots: snapshots
-                    }),
-                    credentials: 'same-origin'
-                });
-
-                const data = await response.json();
-
-                // Check if there's an error in the response
-                if (!response.ok || data.error) {
-                    const errorMessage = data.error || 'Unknown error occurred';
-                    showError('search-results-content', `Error: ${errorMessage}`);
-                    return;
-                }
-
-                const resultsDiv = document.getElementById('search-results-content');
-                resultsDiv.innerHTML = '';
-
-                if (data.results.length === 0) {
-                    resultsDiv.innerHTML = '<p>No results found.</p>';
-                    return;
-                }
-
-                const table = document.createElement('table');
-                table.className = 'table table-striped';
-
-                const thead = document.createElement('thead');
-                thead.innerHTML = `
-                    <tr>
-                        <th>Type</th>
-                        <th style="max-width: 200px;">Name</th>
-                        <th>Path</th>
-                        <th>Size</th>
-                        <th>Snapshot</th>
-                    </tr>
-                `;
-                table.appendChild(thead);
-
-                const tbody = document.createElement('tbody');
-
-                data.results.forEach(result => {
-                    const row = document.createElement('tr');
-
-                    const typeCell = document.createElement('td');
-                    typeCell.textContent = result.type;
-                    row.appendChild(typeCell);
-
-                    const nameCell = document.createElement('td');
-                    nameCell.className = 'filename-cell';
-                    nameCell.textContent = result.name;
-                    nameCell.title = result.name; // Show full name on hover
-                    // Add click handler to show full filename in popup
-                    nameCell.addEventListener('click', (e) => {
-                        showFullFilenamePopup(result.name);
-                    });
-                    row.appendChild(nameCell);
-
-                    const pathCell = document.createElement('td');
-                    pathCell.textContent = result.path;
-                    row.appendChild(pathCell);
-
-                    const sizeCell = document.createElement('td');
-                    if (result.type === 'file') {
-                        sizeCell.textContent = formatBytes(result.size);
-                    } else {
-                        sizeCell.textContent = 'N/A';
-                    }
-                    row.appendChild(sizeCell);
-
-                    const snapshotCell = document.createElement('td');
-                    snapshotCell.textContent = result.snapshot;
-                    row.appendChild(snapshotCell);
-
-                    tbody.appendChild(row);
-                });
-
-                table.appendChild(tbody);
-                resultsDiv.appendChild(table);
-            } catch (error) {
-                console.error('Search failed:', error);
-                showError('search-results-content', `Search failed: ${error.message}`);
-            }
-        }
-        
-        // Perform dry run
-        async function performDryRun(backupTypeParam) {
-            // Set the global backup type variable
-            backupType = backupTypeParam;
-
-            const targetPath = backupTypeParam === 'zip'
-                ? document.getElementById('backup-zip-path').value
-                : document.getElementById('backup-folder-path').value;
-            const compressLevel = parseInt(document.getElementById('backup-zip-compress').value);
-            const maxZipSize = parseInt(document.getElementById('max-zip-size').value) * 1024 * 1024; // Convert MB to bytes
-            const backupName = document.getElementById('backup-name').value || 'backup';
-            const backupTargetName = document.getElementById('backup-target-name').value || 'backup_target';
-
-            const filterInSelect = document.getElementById('backup-filter-in-select');
-            const filterOutSelect = document.getElementById('backup-filter-out-select');
-
-            let filterIn = [];
-            let filterOut = [];
-
-            // Get selected filter in values
-            for (let i = 0; i < filterInSelect.options.length; i++) {
-                if (filterInSelect.options[i].selected) {
-                    filterIn.push(filterInSelect.options[i].value);
-                }
-            }
-
-            // Get selected filter out values
-            for (let i = 0; i < filterOutSelect.options.length; i++) {
-                if (filterOutSelect.options[i].selected) {
-                    filterOut.push(filterOutSelect.options[i].value);
-                }
-            }
-
-            if (!targetPath) {
-                alert('Please specify a target path');
-                return;
-            }
-
-            const response = await fetch(`/api/v1/backup/${backupTypeParam}`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    snapshot_filename: currentSnapshot,
-                    target_path: targetPath,
-                    filter_in: filterIn,
-                    filter_out: filterOut,
-                    compress_level: compressLevel,
-                    dry_run: true,
-                    backup_name: backupName,
-                    backup_target_name: backupTargetName,
-                    max_file_size: maxZipSize
-                }),
-                credentials: 'same-origin'
-            });
-
-            const data = await response.json();
-
-            if (response.ok) {
-                // Cache the results for preview
-                backupPreviewData = data.files_to_backup;
-
-                // Show the preview section
-                document.getElementById('backup-preview').style.display = 'block';
-
-                // Reset pagination
-                backupPreviewCurrentPage = 1;
-                backupPreviewItemsPerPage = parseInt(document.getElementById('preview-pagesize').value);
-
-                // Render the preview table
-                renderPreviewTable();
-            } else {
-                alert('Dry run failed: ' + data.error);
-            }
-        }
-
-        // Render the preview table with pagination, filtering, and sorting
-        function renderPreviewTable() {
-            if (!backupPreviewData) return;
-
-            // Get filter and sort parameters
-            const filterText = document.getElementById('preview-filter').value.toLowerCase();
-            const sortOption = document.getElementById('preview-sort').value;
-
-            // Filter the data
-            let filteredData = backupPreviewData;
-            if (filterText) {
-                filteredData = backupPreviewData.filter(file =>
-                    file.name.toLowerCase().includes(filterText) ||
-                    file.full_path.toLowerCase().includes(filterText)
-                );
-            }
-
-            // Sort the data
-            if (sortOption === 'name') {
-                filteredData.sort((a, b) => a.name.localeCompare(b.name));
-            } else if (sortOption === 'size') {
-                filteredData.sort((a, b) => (b.size || 0) - (a.size || 0));
-            }
-
-            // Calculate pagination
-            const startIndex = (backupPreviewCurrentPage - 1) * backupPreviewItemsPerPage;
-            const endIndex = Math.min(startIndex + backupPreviewItemsPerPage, filteredData.length);
-            const itemsForPage = filteredData.slice(startIndex, endIndex);
-
-            // Render items table
-            const tbody = document.getElementById('preview-tbody');
-            tbody.innerHTML = '';
-
-            if (itemsForPage.length === 0) {
-                const row = document.createElement('tr');
-                const cell = document.createElement('td');
-                cell.setAttribute('colspan', '3');
-                cell.textContent = 'No files match the filter.';
-                cell.className = 'text-center';
-                row.appendChild(cell);
-                tbody.appendChild(row);
-            } else {
-                itemsForPage.forEach(file => {
-                    const row = document.createElement('tr');
-
-                    const nameCell = document.createElement('td');
-                    nameCell.textContent = file.name;
-
-                    const pathCell = document.createElement('td');
-                    pathCell.textContent = file.full_path;
-
-                    const sizeCell = document.createElement('td');
-                    sizeCell.textContent = formatBytes(file.size || 0);
-
-                    row.appendChild(nameCell);
-                    row.appendChild(pathCell);
-                    row.appendChild(sizeCell);
-                    tbody.appendChild(row);
-                });
-            }
-
-            // Render pagination
-            renderPreviewPagination(filteredData.length);
-        }
-
-        // Render pagination controls for preview
-        function renderPreviewPagination(totalItems) {
-            const paginationContainer = document.getElementById('preview-pagination');
-            const totalPages = Math.ceil(totalItems / backupPreviewItemsPerPage);
-
-            paginationContainer.innerHTML = '';
-
-            if (totalPages <= 1) return;
-
-            // Previous button
-            const prevLi = document.createElement('li');
-            prevLi.className = `page-item ${backupPreviewCurrentPage === 1 ? 'disabled' : ''}`;
-            const prevLink = document.createElement('a');
-            prevLink.className = 'page-link';
-            prevLink.href = '#';
-            prevLink.textContent = 'Previous';
-            prevLink.addEventListener('click', function(e) {
-                e.preventDefault();
-                if (backupPreviewCurrentPage > 1) {
-                    backupPreviewCurrentPage--;
-                    renderPreviewTable();
-                }
-            });
-            prevLi.appendChild(prevLink);
-            paginationContainer.appendChild(prevLi);
-
-            // Page numbers
-            const startPage = Math.max(1, backupPreviewCurrentPage - 2);
-            const endPage = Math.min(totalPages, backupPreviewCurrentPage + 2);
-
-            if (startPage > 1) {
-                const firstPage = createPreviewPageLink(1);
-                paginationContainer.appendChild(firstPage);
-
-                if (startPage > 2) {
-                    const ellipsis = document.createElement('li');
-                    ellipsis.className = 'page-item disabled';
-                    ellipsis.innerHTML = '<span class="page-link">...</span>';
-                    paginationContainer.appendChild(ellipsis);
-                }
-            }
-
-            for (let i = startPage; i <= endPage; i++) {
-                const pageLink = createPreviewPageLink(i);
-                paginationContainer.appendChild(pageLink);
-            }
-
-            if (endPage < totalPages) {
-                if (endPage < totalPages - 1) {
-                    const ellipsis = document.createElement('li');
-                    ellipsis.className = 'page-item disabled';
-                    ellipsis.innerHTML = '<span class="page-link">...</span>';
-                    paginationContainer.appendChild(ellipsis);
-                }
-
-                const lastPage = createPreviewPageLink(totalPages);
-                paginationContainer.appendChild(lastPage);
-            }
-
-            // Next button
-            const nextLi = document.createElement('li');
-            nextLi.className = `page-item ${backupPreviewCurrentPage === totalPages ? 'disabled' : ''}`;
-            const nextLink = document.createElement('a');
-            nextLink.className = 'page-link';
-            nextLink.href = '#';
-            nextLink.textContent = 'Next';
-            nextLink.addEventListener('click', function(e) {
-                e.preventDefault();
-                if (backupPreviewCurrentPage < totalPages) {
-                    backupPreviewCurrentPage++;
-                    renderPreviewTable();
-                }
-            });
-            nextLi.appendChild(nextLink);
-            paginationContainer.appendChild(nextLi);
-        }
-
-        // Helper function to create a page link for preview pagination
-        function createPreviewPageLink(pageNumber) {
-            const li = document.createElement('li');
-            li.className = `page-item ${pageNumber === backupPreviewCurrentPage ? 'active' : ''}`;
-
-            const link = document.createElement('a');
-            link.className = 'page-link';
-            link.href = '#';
-            link.textContent = pageNumber;
-            link.addEventListener('click', function(e) {
-                e.preventDefault();
-                backupPreviewCurrentPage = pageNumber;
-                renderPreviewTable();
-            });
-
-            li.appendChild(link);
-            return li;
-        }
-
-        // Confirm and start the actual backup
-        async function confirmAndStartBackup() {
-            const backupName = document.getElementById('backup-name').value || 'backup';
-            const backupTargetName = document.getElementById('backup-target-name').value || 'backup_target';
-
-            // Hide the preview section
-            document.getElementById('backup-preview').style.display = 'none';
-
-            // Show the progress section
-            document.getElementById('backup-progress').style.display = 'block';
-
-            // Reset progress elements
-            document.getElementById('backup-progress-bar').style.width = '0%';
-            document.getElementById('backup-progress-text').textContent = '0/0';
-            document.getElementById('backup-status').textContent = 'Starting...';
-            document.getElementById('current-file').textContent = 'None';
-
-            // Use the global backupType variable that was set when the preview was initiated
-            const currentBackupType = backupType;
-
-            // Get the appropriate target path based on the backup type
-            const targetPath = currentBackupType === 'zip'
-                ? document.getElementById('backup-zip-path').value
-                : document.getElementById('backup-folder-path').value;
-
-            const compressLevel = parseInt(document.getElementById('backup-zip-compress').value);
-            const maxZipSize = parseInt(document.getElementById('max-zip-size').value) * 1024 * 1024; // Convert MB to bytes
-
-            const filterInSelect = document.getElementById('backup-filter-in-select');
-            const filterOutSelect = document.getElementById('backup-filter-out-select');
-
-            let filterIn = [];
-            let filterOut = [];
-
-            // Get selected filter in values
-            for (let i = 0; i < filterInSelect.options.length; i++) {
-                if (filterInSelect.options[i].selected) {
-                    filterIn.push(filterInSelect.options[i].value);
-                }
-            }
-
-            // Get selected filter out values
-            for (let i = 0; i < filterOutSelect.options.length; i++) {
-                if (filterOutSelect.options[i].selected) {
-                    filterOut.push(filterOutSelect.options[i].value);
-                }
-            }
-
-            const response = await fetch(`/api/v1/backup/${currentBackupType}`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    snapshot_filename: currentSnapshot,
-                    target_path: targetPath,
-                    filter_in: filterIn,
-                    filter_out: filterOut,
-                    compress_level: compressLevel,
-                    dry_run: false,
-                    backup_name: backupName,
-                    backup_target_name: backupTargetName,
-                    max_file_size: maxZipSize
-                }),
-                credentials: 'same-origin'
-            });
-
-            const data = await response.json();
-
-            if (response.ok) {
-                backupTaskId = data.task_id;
-
-                // Start monitoring the backup progress
-                startBackupProgressMonitoring();
-            } else {
-                alert('Backup failed: ' + data.error);
-                // Hide progress section
-                document.getElementById('backup-progress').style.display = 'none';
-            }
-        }
-
-        // Start monitoring backup progress
-        function startBackupProgressMonitoring() {
-            if (backupInterval) {
-                clearInterval(backupInterval);
-            }
-
-            backupInterval = setInterval(async () => {
-                if (!backupTaskId) {
-                    clearInterval(backupInterval);
-                    return;
-                }
-
-                try {
-                    const response = await fetch(`/api/v1/backup/status/${backupTaskId}`, {
-                        method: 'GET',
-                        credentials: 'same-origin'
-                    });
-
-                    const data = await response.json();
-
-                    if (response.ok) {
-                        // Update progress bar
-                        const progressBar = document.getElementById('backup-progress-bar');
-                        progressBar.style.width = `${data.progress}%`;
-
-                        // Update progress text
-                        document.getElementById('backup-progress-text').textContent =
-                            `${data.completed_files}/${data.total_files}` +
-                            (data.failed_files ? ` (${data.failed_files} failed)` : '');
-
-                        // Update status
-                        document.getElementById('backup-status').textContent = data.status;
-
-                        // Update current file
-                        if (data.current_file) {
-                            document.getElementById('current-file').textContent = data.current_file;
-                        }
-
-                        // If the task is finished, stop monitoring
-                        if (['completed', 'completed_with_errors', 'error', 'cancelled'].includes(data.status)) {
-                            clearInterval(backupInterval);
-
-                            if (data.status === 'completed') {
-                                alert(`Backup completed successfully! ${data.completed_files} files backed up.`);
-                            } else if (data.status === 'completed_with_errors') {
-                                alert(`Backup finished with errors: ${data.completed_files} of ` +
-                                      `${data.total_files} files backed up, ${data.failed_files} failed.\n\n` +
-                                      (data.errors || []).slice(0, 5)
-                                          .map(e => `${e.path}: ${e.error}`).join('\n'));
-                            } else if (data.status === 'error') {
-                                alert(`Backup failed: ${data.error}`);
-                            } else if (data.status === 'cancelled') {
-                                alert('Backup was cancelled.');
-                            }
-                        }
-                    } else {
-                        clearInterval(backupInterval);
-                        alert('Failed to get backup status');
-                    }
-                } catch (error) {
-                    clearInterval(backupInterval);
-                    console.error('Error checking backup status:', error);
-                }
-            }, 1000); // Check every second
-        }
-
-        // Cancel backup preview
-        function cancelPreview() {
-            document.getElementById('backup-preview').style.display = 'none';
-            backupPreviewData = null;
-        }
-
-        // Stop a running backup
-        async function stopBackup() {
-            if (!backupTaskId) return;
-
-            const response = await fetch(`/api/v1/backup/stop/${backupTaskId}`, {
-                method: 'POST',
-                credentials: 'same-origin'
-            });
-
-            const data = await response.json();
-
-            if (response.ok) {
-                alert('Backup stopped successfully');
-                // Hide progress section
-                document.getElementById('backup-progress').style.display = 'none';
-
-                // Clear interval
-                if (backupInterval) {
-                    clearInterval(backupInterval);
-                }
-
-                backupTaskId = null;
-            } else {
-                alert('Failed to stop backup: ' + data.error);
-            }
-        }
-
-        // Create ZIP backup (updated to use new form fields)
-        async function createZipBackup() {
-            // This function is now called after dry run, so we'll call performDryRun first
-            // This function can be removed or can now call confirmAndStartBackup directly
-            // For now, let's make it do dry run as well to maintain the button's functionality
-            await performDryRun('zip');
-        }
-
-        // Create folder backup (updated to use new form fields)
-        async function createFolderBackup() {
-            // This function is now called after dry run, so we'll call performDryRun first
-            // This function can be removed or can now call confirmAndStartBackup directly
-            // For now, let's make it do dry run as well to maintain the button's functionality
-            await performDryRun('folder');
-        }
-        
-        // Load groups for a snapshot
-        async function loadGroups(snapshot) {
-            if (!snapshot) return;
-
-            const response = await fetch(`/api/v1/groups/${snapshot}`, {
-                method: 'GET',
-                credentials: 'same-origin'
-            });
-
-            const data = await response.json();
-            allGroups = data.groups;
-
-            // Update the filter select (for inclusion)
-            const filterSelect = document.getElementById('filter-select');
-            filterSelect.innerHTML = '';
-
-            data.groups.forEach(group => {
-                const option = document.createElement('option');
-                option.value = group.name;
-                option.textContent = group.name;
-                filterSelect.appendChild(option);
-            });
-
-            // Update the filter out select (for exclusion)
-            const filterOutSelect = document.getElementById('filter-out-select');
-            filterOutSelect.innerHTML = '';
-
-            data.groups.forEach(group => {
-                const option = document.createElement('option');
-                option.value = group.name;
-                option.textContent = group.name;
-                filterOutSelect.appendChild(option);
-            });
-
-            // Update the backup filter in select
-            const backupFilterInSelect = document.getElementById('backup-filter-in-select');
-            backupFilterInSelect.innerHTML = '';
-
-            data.groups.forEach(group => {
-                const option = document.createElement('option');
-                option.value = group.name;
-                option.textContent = group.name;
-                backupFilterInSelect.appendChild(option);
-            });
-
-            // Update the backup filter out select
-            const backupFilterOutSelect = document.getElementById('backup-filter-out-select');
-            backupFilterOutSelect.innerHTML = '';
-
-            data.groups.forEach(group => {
-                const option = document.createElement('option');
-                option.value = group.name;
-                option.textContent = group.name;
-                backupFilterOutSelect.appendChild(option);
-            });
-
-            // Update the old backup filter select for compatibility
-            const backupFilterSelect = document.getElementById('backup-filter-select');
-            if (backupFilterSelect) {
-                backupFilterSelect.innerHTML = '';
-
-                data.groups.forEach(group => {
-                    const option = document.createElement('option');
-                    option.value = group.name;
-                    option.textContent = group.name;
-                    backupFilterSelect.appendChild(option);
-                });
-            }
-
-            // Update the groups list in the groups tab
-            updateGroupsList();
-        }
-
-        // Update the groups list in the groups tab
-        function updateGroupsList() {
-            const groupsListContent = document.getElementById('groups-list-content');
-            groupsListContent.innerHTML = '';
-
-            if (allGroups.length === 0) {
-                groupsListContent.innerHTML = '<p>No groups available for this snapshot.</p>';
-                return;
-            }
-
-            const ul = document.createElement('ul');
-            ul.className = 'list-group';
-
-            allGroups.forEach(group => {
-                const li = document.createElement('li');
-                li.className = 'list-group-item d-flex justify-content-between align-items-center';
-
-                // textContent, never innerHTML: a group name is user data and
-                // would otherwise execute as HTML in every operator's browser.
-                const info = document.createElement('div');
-                const name = document.createElement('strong');
-                name.textContent = group.name;
-                const counts = document.createElement('small');
-                counts.className = 'text-muted';
-                counts.textContent = `Files: ${group.file_count} | Directories: ${group.dir_count} | Total: ${group.total_count}`;
-                info.appendChild(name);
-                info.appendChild(document.createElement('br'));
-                info.appendChild(counts);
-
-                const actions = document.createElement('div');
-                const buttons = [
-                    ['View', 'btn-outline-primary me-1', () => viewGroup(currentSnapshot, group.name)],
-                    ['Add as Default', 'btn-outline-secondary me-1', () => addGroupAsDefault(group.name)],
-                    ['Remove', 'btn-outline-danger', () => removeGroup(currentSnapshot, group.name)],
-                ];
-                buttons.forEach(([label, className, handler]) => {
-                    const button = document.createElement('button');
-                    button.className = `btn btn-sm ${className}`;
-                    button.textContent = label;
-                    button.addEventListener('click', handler);
-                    actions.appendChild(button);
-                });
-
-                li.appendChild(info);
-                li.appendChild(actions);
-                ul.appendChild(li);
-            });
-
-            groupsListContent.appendChild(ul);
-        }
-
-        // View details of a specific group
-        async function viewGroup(snapshot, group) {
-            const response = await fetch(`/api/v1/group/${snapshot}/files?group_name=${encodeURIComponent(group)}`, {
-                method: 'GET',
-                credentials: 'same-origin'
-            });
-
-            const data = await response.json();
-
-            if (!response.ok) {
-                alert('Error viewing group: ' + (data.error || 'Unknown error'));
-                return;
-            }
-
-            // Cache the group data
-            currentGroupData = {
-                name: group,
-                files: data.files.map(file => ({ name: file, type: 'file' })),
-                dirs: data.dirs.map(dir => ({ name: dir, type: 'directory' })),
-                allItems: []
-            };
-
-            // Combine files and directories
-            currentGroupData.allItems = [
-                ...currentGroupData.files,
-                ...currentGroupData.dirs
-            ];
-
-            // Reset pagination
-            currentPage = 1;
-            itemsPerPage = 10;
-
-            // Create modal for group details
-            const modalHtml = `
-                <div class="modal fade" id="groupModal" tabindex="-1" aria-hidden="true">
-                    <div class="modal-dialog modal-xl">
-                        <div class="modal-content">
-                            <div class="modal-header">
-                                <h5 class="modal-title" id="groupModalTitle"></h5>
-                                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-                            </div>
-                            <div class="modal-body">
-                                <div class="row mb-3">
-                                    <div class="col-md-6">
-                                        <label for="filter-input" class="form-label">Filter items:</label>
-                                        <input type="text" class="form-control" id="filter-input" placeholder="Enter name to filter...">
-                                    </div>
-                                    <div class="col-md-3">
-                                        <label for="items-per-page" class="form-label">Items per page:</label>
-                                        <select class="form-select" id="items-per-page">
-                                            <option value="5">5</option>
-                                            <option value="10" selected>10</option>
-                                            <option value="20">20</option>
-                                            <option value="50">50</option>
-                                        </select>
-                                    </div>
-                                    <div class="col-md-3">
-                                        <label class="form-label">&nbsp;</label> <!-- Spacer for alignment -->
-                                        <div class="d-grid">
-                                            <button class="btn btn-primary" id="apply-filter">Apply Filter</button>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                <div class="table-responsive">
-                                    <table class="table table-striped" id="group-items-table">
-                                        <thead>
-                                            <tr>
-                                                <th>Name</th>
-                                                <th>Type</th>
-                                                <th>Actions</th>
-                                            </tr>
-                                        </thead>
-                                        <tbody id="group-items-tbody">
-                                            <!-- Items will be populated here -->
-                                        </tbody>
-                                    </table>
-                                </div>
-
-                                <nav aria-label="Page navigation">
-                                    <ul class="pagination justify-content-center" id="pagination-container">
-                                        <!-- Pagination links will be populated here -->
-                                    </ul>
-                                </nav>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            `;
-
-            // Remove any existing modal first
-            const existingModal = document.getElementById('groupModal');
-            if (existingModal) {
-                existingModal.remove();
-            }
-
-            // Add the modal HTML to the body
-            document.body.insertAdjacentHTML('beforeend', modalHtml);
-
-            // Show the modal
-            const modalElement = document.getElementById('groupModal');
-            // textContent so a group name cannot inject markup into the modal.
-            document.getElementById('groupModalTitle').textContent = `Group: ${group}`;
-            const modal = new bootstrap.Modal(modalElement);
-            modal.show();
-
-            // Add event listeners for filtering and pagination
-            document.getElementById('apply-filter').addEventListener('click', renderGroupItems);
-            document.getElementById('items-per-page').addEventListener('change', function() {
-                itemsPerPage = parseInt(this.value);
-                currentPage = 1; // Reset to first page
-                renderGroupItems();
-            });
-            document.getElementById('filter-input').addEventListener('keyup', function(event) {
-                if (event.key === 'Enter') {
-                    renderGroupItems();
-                }
-            });
-
-            // Initial render
-            renderGroupItems();
-        }
-
-        // Render group items with filtering and pagination
-        function renderGroupItems() {
-            if (!currentGroupData) return;
-
-            const filterText = document.getElementById('filter-input').value.toLowerCase();
-            const itemsPerPageSelect = document.getElementById('items-per-page');
-            itemsPerPage = parseInt(itemsPerPageSelect.value);
-
-            // Filter items
-            let filteredItems = currentGroupData.allItems;
-            if (filterText) {
-                filteredItems = currentGroupData.allItems.filter(item =>
-                    item.name.toLowerCase().includes(filterText)
-                );
-            }
-
-            // Calculate pagination
-            const totalPages = Math.ceil(filteredItems.length / itemsPerPage);
-            if (currentPage > totalPages && totalPages > 0) {
-                currentPage = totalPages;
-            } else if (totalPages === 0) {
-                currentPage = 1;
-            }
-
-            // Get items for current page
-            const startIndex = (currentPage - 1) * itemsPerPage;
-            const endIndex = Math.min(startIndex + itemsPerPage, filteredItems.length);
-            const itemsForPage = filteredItems.slice(startIndex, endIndex);
-
-            // Render items table
-            const tbody = document.getElementById('group-items-tbody');
-            tbody.innerHTML = '';
-
-            if (itemsForPage.length === 0) {
-                const row = document.createElement('tr');
-                const cell = document.createElement('td');
-                cell.setAttribute('colspan', '3');
-                cell.textContent = 'No items match the filter.';
-                cell.className = 'text-center';
-                row.appendChild(cell);
-                tbody.appendChild(row);
-            } else {
-                itemsForPage.forEach(item => {
-                    const row = document.createElement('tr');
-
-                    const nameCell = document.createElement('td');
-                    nameCell.textContent = item.name;
-
-                    const typeCell = document.createElement('td');
-                    typeCell.textContent = item.type;
-
-                    // Create actions cell with remove button
-                    const actionsCell = document.createElement('td');
-                    const removeBtn = document.createElement('button');
-                    removeBtn.className = 'btn btn-sm btn-outline-danger';
-                    removeBtn.textContent = 'Remove';
-                    removeBtn.addEventListener('click', function() {
-                        removeItemFromGroup(currentGroupData.name, item.name, item.type);
-                    });
-                    actionsCell.appendChild(removeBtn);
-
-                    row.appendChild(nameCell);
-                    row.appendChild(typeCell);
-                    row.appendChild(actionsCell);
-                    tbody.appendChild(row);
-                });
-            }
-
-            // Render pagination
-            renderPagination(totalPages, filteredItems.length);
-        }
-
-        // Render pagination controls
-        function renderPagination(totalPages, totalItems) {
-            const paginationContainer = document.getElementById('pagination-container');
-            paginationContainer.innerHTML = '';
-
-            if (totalPages <= 1) return;
-
-            // Previous button
-            const prevLi = document.createElement('li');
-            prevLi.className = `page-item ${currentPage === 1 ? 'disabled' : ''}`;
-            const prevLink = document.createElement('a');
-            prevLink.className = 'page-link';
-            prevLink.href = '#';
-            prevLink.textContent = 'Previous';
-            prevLink.addEventListener('click', function(e) {
-                e.preventDefault();
-                if (currentPage > 1) {
-                    currentPage--;
-                    renderGroupItems();
-                }
-            });
-            prevLi.appendChild(prevLink);
-            paginationContainer.appendChild(prevLi);
-
-            // Page numbers
-            const startPage = Math.max(1, currentPage - 2);
-            const endPage = Math.min(totalPages, currentPage + 2);
-
-            if (startPage > 1) {
-                const firstPage = createPageLink(1);
-                paginationContainer.appendChild(firstPage);
-
-                if (startPage > 2) {
-                    const ellipsis = document.createElement('li');
-                    ellipsis.className = 'page-item disabled';
-                    ellipsis.innerHTML = '<span class="page-link">...</span>';
-                    paginationContainer.appendChild(ellipsis);
-                }
-            }
-
-            for (let i = startPage; i <= endPage; i++) {
-                const pageLink = createPageLink(i);
-                paginationContainer.appendChild(pageLink);
-            }
-
-            if (endPage < totalPages) {
-                if (endPage < totalPages - 1) {
-                    const ellipsis = document.createElement('li');
-                    ellipsis.className = 'page-item disabled';
-                    ellipsis.innerHTML = '<span class="page-link">...</span>';
-                    paginationContainer.appendChild(ellipsis);
-                }
-
-                const lastPage = createPageLink(totalPages);
-                paginationContainer.appendChild(lastPage);
-            }
-
-            // Next button
-            const nextLi = document.createElement('li');
-            nextLi.className = `page-item ${currentPage === totalPages ? 'disabled' : ''}`;
-            const nextLink = document.createElement('a');
-            nextLink.className = 'page-link';
-            nextLink.href = '#';
-            nextLink.textContent = 'Next';
-            nextLink.addEventListener('click', function(e) {
-                e.preventDefault();
-                if (currentPage < totalPages) {
-                    currentPage++;
-                    renderGroupItems();
-                }
-            });
-            nextLi.appendChild(nextLink);
-            paginationContainer.appendChild(nextLi);
-        }
-
-        // Helper function to create a page link
-        function createPageLink(pageNumber) {
-            const li = document.createElement('li');
-            li.className = `page-item ${pageNumber === currentPage ? 'active' : ''}`;
-
-            const link = document.createElement('a');
-            link.className = 'page-link';
-            link.href = '#';
-            link.textContent = pageNumber;
-            link.addEventListener('click', function(e) {
-                e.preventDefault();
-                currentPage = pageNumber;
-                renderGroupItems();
-            });
-
-            li.appendChild(link);
-            return li;
-        }
-
-        // Remove an item from a group
-        async function removeItemFromGroup(groupName, itemName, itemType) {
-            if (!currentSnapshot) {
-                alert('Please select a snapshot first');
-                return;
-            }
-
-            const result = await confirm(`Are you sure you want to remove "${itemName}" from group "${groupName}"?`);
-            if (!result) {
-                return; // User cancelled
-            }
-
-            // Determine the correct endpoint based on item type
-            let endpoint;
-            if (itemType === 'file') {
-                endpoint = `/api/v1/group/${currentSnapshot}/remove_file`;
-            } else if (itemType === 'directory') {
-                endpoint = `/api/v1/group/${currentSnapshot}/remove_dir`;
-            } else {
-                alert('Invalid item type. Must be "file" or "directory"');
-                return;
-            }
-
-            const response = await fetch(endpoint, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    path: itemName,
-                    group_name: groupName
-                }),
-                credentials: 'same-origin'
-            });
-
-            const data = await response.json();
-
-            if (response.ok) {
-                alert(`Item removed from group "${groupName}" successfully!`);
-                // Refresh the current view to reflect the change
-                viewGroup(currentSnapshot, groupName);
-            } else {
-                alert('Failed to remove item from group: ' + (data.error || 'Unknown error'));
-            }
-        }
-
-        // Remove a group
-        async function removeGroup(snapshot, group) {
-            if (!confirm(`Are you sure you want to remove the group "${group}"?`)) {
-                return;
-            }
-
-            // This would require a backend endpoint to delete a group
-            // For now, we can just show a message
-            alert('Group removal is not implemented in this version.');
-        }
-
-        // Add a group as default
-        function addGroupAsDefault(groupName) {
-            // Check if the group is already in the default groups
-            if (defaultGroups.includes(groupName)) {
-                alert(`"${groupName}" is already a default group.`);
-                return;
-            }
-
-            // Add the group to default groups
-            defaultGroups.push(groupName);
-
-            // Update the UI
-            updateDefaultGroupsUI();
-
-            alert(`"${groupName}" has been added as a default group.`);
-        }
-        
-        // Add an item to a group
-        async function addItemToGroup(itemPath, itemType, groupName) {
-            if (!currentSnapshot) {
-                alert('Please select a snapshot first');
-                return;
-            }
-
-            // Determine the correct endpoint based on item type
-            let endpoint;
-            if (itemType === 'f') {
-                endpoint = `/api/v1/group/${currentSnapshot}/add_file`;
-            } else if (itemType === 'd') {
-                endpoint = `/api/v1/group/${currentSnapshot}/add_dir`;
-            } else {
-                alert('Invalid item type. Must be "f" for file or "d" for directory');
-                return;
-            }
-
-            const response = await fetch(endpoint, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    path: itemPath,
-                    group_name: groupName
-                }),
-                credentials: 'same-origin'
-            });
-
-            const data = await response.json();
-
-            if (response.ok) {
-                alert(`Item added to group "${groupName}" successfully!`);
-                // Optionally, reload the current path to reflect the change
-                await loadPath(currentSnapshot, currentPath);
-            } else {
-                alert('Failed to add item to group: ' + (data.error || 'Unknown error'));
-            }
-        }
-
-        // Create a new group
-        async function createGroup() {
-            const groupName = document.getElementById('new-group-name').value;
-
-            if (!groupName) {
-                alert('Please enter a group name');
-                return;
-            }
-
-            // For now, just add it to the default groups in the UI
-            // In a real implementation, we would create it via API
-            if (!defaultGroups.includes(groupName)) {
-                defaultGroups.push(groupName);
-                updateDefaultGroupsUI();
-            }
-
-            document.getElementById('new-group-name').value = '';
-        }
-        
-        // Update the default groups UI
-        function updateDefaultGroupsUI() {
-            const container = document.getElementById('default-groups-content');
-            container.innerHTML = '';
-            
-            if (defaultGroups.length === 0) {
-                container.innerHTML = '<p>No default groups set.</p>';
-                return;
-            }
-            
-            const list = document.createElement('ul');
-            defaultGroups.forEach(group => {
-                const li = document.createElement('li');
-                li.textContent = group;
-                
-                const removeBtn = document.createElement('button');
-                removeBtn.className = 'btn btn-sm btn-danger ms-2';
-                removeBtn.textContent = 'Remove';
-                removeBtn.addEventListener('click', () => {
-                    defaultGroups = defaultGroups.filter(g => g !== group);
-                    updateDefaultGroupsUI();
-                });
-                
-                li.appendChild(removeBtn);
-                list.appendChild(li);
-            });
-            
-            container.appendChild(list);
-        }
-        
-        // Helper to format bytes
-        function formatBytes(bytes) {
-            const value = Number(bytes);
-            if (!Number.isFinite(value) || value < 0) return 'N/A';
-            if (value === 0) return '0 B';
-
-            const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-            const i = Math.min(Math.floor(Math.log(value) / Math.log(1024)), units.length - 1);
-            return parseFloat((value / Math.pow(1024, i)).toFixed(2)) + ' ' + units[i];
-        }
-
-        function scanDurationSeconds(scan) {
-            if (typeof scan.duration === 'number') return scan.duration;
-            if (!scan.start_time) return null;
-            const end = scan.finish_time || (
-                scan.status === 'running' ? Math.floor(Date.now() / 1000) : null);
-            if (end == null) return null;
-            return Math.max(0, end - scan.start_time);
-        }
-
-        function formatDuration(seconds) {
-            if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '';
-            seconds = Math.floor(seconds);
-            const hours = Math.floor(seconds / 3600);
-            const minutes = Math.floor((seconds % 3600) / 60);
-            const rest = seconds % 60;
-            if (hours > 0) return `${hours}h ${minutes}m ${rest}s`;
-            if (minutes > 0) return `${minutes}m ${rest}s`;
-            return `${rest}s`;
-        }
-
-        // Sorting, filtering, and paging variables
-        let currentDirsPage = 1;
-        let currentFilesPage = 1;
-        let dirsPerPage = 10;
-        let filesPerPage = 10;
-        let dirsSortColumn = 'size';
-        let filesSortColumn = 'size';
-        let dirsSortDirection = 'desc';  // Default to descending (large to small)
-        let filesSortDirection = 'desc';
-        let originalDirs = []; // Cache of original directories
-        let originalFiles = []; // Cache of original files
-
-        // Initialize the explorer functionality
-        function initializeExplorer() {
-            // Set default sort options
-            document.getElementById('dirs-sort').value = dirsSortColumn;
-            document.getElementById('files-sort').value = filesSortColumn;
-            document.getElementById('dirs-pagesize').value = dirsPerPage;
-            document.getElementById('files-pagesize').value = filesPerPage;
-
-            // Add event listeners for sorting
-            const dirHeaders = document.querySelectorAll('#dirs-container .sortable-header');
-            dirHeaders.forEach(header => {
-                header.addEventListener('click', () => {
-                    const column = header.getAttribute('data-column');
-                    sortDirectories(column);
-                });
-            });
-
-            const fileHeaders = document.querySelectorAll('#files-container .sortable-header');
-            fileHeaders.forEach(header => {
-                header.addEventListener('click', () => {
-                    const column = header.getAttribute('data-column');
-                    sortFiles(column);
-                });
-            });
-
-            // Add event listeners for filter inputs
-            document.getElementById('dirs-filter').addEventListener('input', filterAndRenderDirectories);
-            document.getElementById('files-filter').addEventListener('input', filterAndRenderFiles);
-
-            // Add event listeners for sort selection
-            document.getElementById('dirs-sort').addEventListener('change', () => {
-                dirsSortColumn = document.getElementById('dirs-sort').value;
-                sortDirectories(dirsSortColumn);
-            });
-
-            document.getElementById('files-sort').addEventListener('change', () => {
-                filesSortColumn = document.getElementById('files-sort').value;
-                sortFiles(filesSortColumn);
-            });
-
-            // Add event listeners for page size selection
-            document.getElementById('dirs-pagesize').addEventListener('change', () => {
-                dirsPerPage = parseInt(document.getElementById('dirs-pagesize').value);
-                currentDirsPage = 1; // Reset to first page
-                renderDirectoryTable();
-            });
-
-            document.getElementById('files-pagesize').addEventListener('change', () => {
-                filesPerPage = parseInt(document.getElementById('files-pagesize').value);
-                currentFilesPage = 1; // Reset to first page
-                renderFileTable();
-            });
-        }
-
-        function useLocalStats() {
-            return document.getElementById('local-only-stats-check').checked;
-        }
-
-        function displayedDirectorySize(directory) {
-            return useLocalStats() ? directory.local_size : directory.S;
-        }
-
-        function displayedDirectoryCount(directory) {
-            return useLocalStats() ? directory.local_file_count : directory.C;
-        }
-
-        function updateLocalStatsDisplay() {
-            const localOnly = useLocalStats();
-            document.getElementById('dirs-size-heading').textContent =
-                localOnly ? 'Fully Local Size' : 'Total Size';
-            document.getElementById('dirs-files-heading').textContent =
-                localOnly ? 'Fully Local Files' : 'Total Files';
-
-            const stats = document.getElementById('path-stats');
-            if (!currentPathStats) {
-                stats.textContent = '';
-                return;
-            }
-            const size = localOnly ? currentPathStats.local_size : currentPathStats.S;
-            const count = localOnly
-                ? currentPathStats.local_file_count
-                : currentPathStats.C;
-            const label = localOnly ? 'Fully local' : 'All files';
-            stats.textContent = `${label}: ${count || 0} files, ${formatBytes(size || 0)}`;
-        }
-
-        // Sorting functions
-        function sortDirectories(column, set=false) {
-            if (!set) {
-                if (column === dirsSortColumn) {
-                    // If clicking the same column, toggle sort direction
-                    dirsSortDirection = dirsSortDirection === 'asc' ? 'desc' : 'asc';
-                } else {
-                    // If clicking a new column, default to descending, but for size default to descending (large to small)
-                    dirsSortColumn = column;
-                    dirsSortDirection = (column === 'size') ? 'desc' : 'desc';
-                }
-            }
-            dirsSortColumn = column;
-            // Update sort indicator in UI
-            updateSortIndicators('#dirs-container', column, dirsSortDirection);
-
-            // Sort the directories array
-            originalDirs.sort((a, b) => {
-                let valA, valB;
-
-                switch (column) {
-                    case 'name':
-                        valA = a.name.toLowerCase();
-                        valB = b.name.toLowerCase();
-                        if (dirsSortDirection === 'asc') {
-                            return valA.localeCompare(valB);
-                        } else {
-                            return valB.localeCompare(valA);
-                        }
-                    case 'size':
-                        valA = displayedDirectorySize(a) || 0;
-                        valB = displayedDirectorySize(b) || 0;
-                        if (dirsSortDirection === 'asc') {
-                            return valA - valB;
-                        } else {
-                            return valB - valA;
-                        }
-                    case 'files':
-                        valA = displayedDirectoryCount(a) || 0;
-                        valB = displayedDirectoryCount(b) || 0;
-                        if (dirsSortDirection === 'asc') {
-                            return valA - valB;
-                        } else {
-                            return valB - valA;
-                        }
-                    case 'created':
-                        valA = new Date(a.created).getTime();
-                        valB = new Date(b.created).getTime();
-                        if (dirsSortDirection === 'asc') {
-                            return valA - valB;
-                        } else {
-                            return valB - valA;
-                        }
-                    case 'modified':
-                        valA = new Date(a.modified).getTime();
-                        valB = new Date(b.modified).getTime();
-                        if (dirsSortDirection === 'asc') {
-                            return valA - valB;
-                        } else {
-                            return valB - valA;
-                        }
-                    case 'accessed':
-                        valA = new Date(a.accessed).getTime();
-                        valB = new Date(b.accessed).getTime();
-                        if (dirsSortDirection === 'asc') {
-                            return valA - valB;
-                        } else {
-                            return valB - valA;
-                        }
-                }
-            });
-
-            // Update the sort dropdown
-            document.getElementById('dirs-sort').value = column;
-
-            // Render the directory table
-            renderDirectoryTable();
-        }
-
-        function sortFiles(column, set=false) {
-            if (!set) {
-                if (column === filesSortColumn) {
-                    // If clicking the same column, toggle sort direction
-                    filesSortDirection = filesSortDirection === 'asc' ? 'desc' : 'asc';
-                } else {
-                    // If clicking a new column, default to descending, but for size default to descending (large to small)
-                    filesSortColumn = column;
-                    filesSortDirection = (column === 'size') ? 'desc' : 'desc';
-                }
-            }
-            filesSortColumn = column;
-
-            // Update sort indicator in UI
-            updateSortIndicators('#files-container', column, filesSortDirection);
-
-            // Sort the files array
-            originalFiles.sort((a, b) => {
-                let valA, valB;
-
-                switch (column) {
-                    case 'name':
-                        valA = a.name.toLowerCase();
-                        valB = b.name.toLowerCase();
-                        if (filesSortDirection === 'asc') {
-                            return valA.localeCompare(valB);
-                        } else {
-                            return valB.localeCompare(valA);
-                        }
-                    case 'size':
-                        valA = a.size || 0;
-                        valB = b.size || 0;
-                        if (filesSortDirection === 'asc') {
-                            return valA - valB;
-                        } else {
-                            return valB - valA;
-                        }
-                    case 'created':
-                        valA = new Date(a.created).getTime();
-                        valB = new Date(b.created).getTime();
-                        if (filesSortDirection === 'asc') {
-                            return valA - valB;
-                        } else {
-                            return valB - valA;
-                        }
-                    case 'modified':
-                        valA = new Date(a.modified).getTime();
-                        valB = new Date(b.modified).getTime();
-                        if (filesSortDirection === 'asc') {
-                            return valA - valB;
-                        } else {
-                            return valB - valA;
-                        }
-                    case 'accessed':
-                        valA = new Date(a.accessed).getTime();
-                        valB = new Date(b.accessed).getTime();
-                        if (filesSortDirection === 'asc') {
-                            return valA - valB;
-                        } else {
-                            return valB - valA;
-                        }
-                }
-            });
-
-            // Update the sort dropdown
-            document.getElementById('files-sort').value = column;
-
-            // Render the file table
-            renderFileTable();
-        }
-
-        // Update sort indicators in the UI
-        function updateSortIndicators(container, activeColumn, direction) {
-            // Clear all indicators in the container
-            const indicators = document.querySelectorAll(`${container} .sort-indicator`);
-            indicators.forEach(indicator => indicator.textContent = '');
-
-            // Set the active indicator
-            const activeHeader = document.querySelector(`${container} th[data-column="${activeColumn}"] .sort-indicator`);
-            if (activeHeader) {
-                activeHeader.textContent = direction === 'asc' ? '↑' : '↓';
-            }
-        }
-
-        // Filtering functions
-        function filterAndRenderDirectories() {
-            currentDirsPage = 1; // Reset to first page when filtering
-            renderDirectoryTable();
-        }
-
-        function filterAndRenderFiles() {
-            currentFilesPage = 1; // Reset to first page when filtering
-            renderFileTable();
-        }
-
-        // Rendering functions
-        function renderDirectoryTable() {
-            const filterText = document.getElementById('dirs-filter').value.toLowerCase();
-
-            // Filter directories based on the input
-            const filteredDirs = originalDirs.filter(dir =>
-                dir.name.toLowerCase().includes(filterText)
-            );
-
-            // Calculate pagination
-            const startIndex = (currentDirsPage - 1) * dirsPerPage;
-            const endIndex = Math.min(startIndex + dirsPerPage, filteredDirs.length);
-            const dirsForPage = filteredDirs.slice(startIndex, endIndex);
-
-            // Render directories table
-            const dirsTbody = document.getElementById('dirs-tbody');
-            dirsTbody.innerHTML = '';
-
-            if (dirsForPage.length === 0) {
-                const row = document.createElement('tr');
-                const cell = document.createElement('td');
-                cell.setAttribute('colspan', '7');
-                cell.textContent = 'No directories match the filter.';
-                cell.className = 'text-center';
-                row.appendChild(cell);
-                dirsTbody.appendChild(row);
-            } else {
-                dirsForPage.forEach(dir => {
-                    const row = document.createElement('tr');
-
-                    // Create clickable directory name
-                    const nameCell = document.createElement('td');
-                    nameCell.className = 'filename-cell';
-                    const nameLink = document.createElement('a');
-                    nameLink.href = '#';
-                    nameLink.textContent = dir.name;
-                    nameLink.title = dir.name; // Show full name on hover
-                    // Add click handler for navigation
-                    nameLink.addEventListener('click', (e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        const newPath = currentPath === '/'
-                            ? `/${dir.name}`
-                            : `${currentPath}/${dir.name}`;
-                        loadPath(currentSnapshot, newPath);
-                    });
-                    // Add click handler to show full filename in popup
-                    nameCell.addEventListener('click', (e) => {
-                        if (e.target === nameCell || e.target === nameLink) {
-                            showFullFilenamePopup(dir.name);
-                        }
-                    });
-                    nameCell.appendChild(nameLink);
-
-                    row.appendChild(nameCell);
-                    row.appendChild(createTextCell(
-                        formatBytes(displayedDirectorySize(dir) || 0)));
-                    row.appendChild(createTextCell(displayedDirectoryCount(dir) || 0));
-                    row.appendChild(createTextCell(formatTimestamp(dir.created) || 'N/A'));
-                    row.appendChild(createTextCell(formatTimestamp(dir.modified) || 'N/A'));
-                    row.appendChild(createTextCell(formatTimestamp(dir.accessed) || 'N/A'));
-
-                    // Create Groups cell with links to add to default groups
-                    const groupsCell = document.createElement('td');
-                    const fullDirPath = currentPath === '/' ? `/${dir.name}` : `${currentPath}/${dir.name}`;
-                    const groupLinks = [];
-
-                    defaultGroups.forEach(group => {
-                        const link = document.createElement('a');
-                        link.href = '#';
-                        link.textContent = group;
-                        link.style.marginRight = '5px';
-                        link.addEventListener('click', (e) => {
-                            e.preventDefault();
-                            addItemToGroup(fullDirPath, 'd', group);
-                        });
-                        groupLinks.push(link);
-                    });
-
-                    if (groupLinks.length > 0) {
-                        groupsCell.appendChild(document.createTextNode('Add to: '));
-                        groupLinks.forEach((link, index) => {
-                            groupsCell.appendChild(link);
-                            if (index < groupLinks.length - 1) {
-                                groupsCell.appendChild(document.createTextNode(', '));
-                            }
-                        });
-                    } else {
-                        groupsCell.textContent = 'No groups available';
-                    }
-
-                    row.appendChild(groupsCell);
-
-                    dirsTbody.appendChild(row);
-                });
-            }
-
-            // Render pagination
-            renderDirectoryPagination(filteredDirs.length);
-        }
-
-        function renderFileTable() {
-            const filterText = document.getElementById('files-filter').value.toLowerCase();
-
-            // Filter files based on the input
-            const filteredFiles = originalFiles.filter(file =>
-                file.name.toLowerCase().includes(filterText)
-            );
-
-            // Calculate pagination
-            const startIndex = (currentFilesPage - 1) * filesPerPage;
-            const endIndex = Math.min(startIndex + filesPerPage, filteredFiles.length);
-            const filesForPage = filteredFiles.slice(startIndex, endIndex);
-
-            // Render files table
-            const filesTbody = document.getElementById('files-tbody');
-            filesTbody.innerHTML = '';
-
-            if (filesForPage.length === 0) {
-                const row = document.createElement('tr');
-                const cell = document.createElement('td');
-                cell.setAttribute('colspan', '7');
-                cell.textContent = 'No files match the filter.';
-                cell.className = 'text-center';
-                row.appendChild(cell);
-                filesTbody.appendChild(row);
-            } else {
-                filesForPage.forEach(file => {
-                    const row = document.createElement('tr');
-
-                    // Create file name cell
-                    const nameCell = document.createElement('td');
-                    nameCell.className = 'filename-cell';
-                    nameCell.textContent = file.name;
-                    nameCell.title = file.name; // Show full name on hover
-                    // Add click handler to show full filename in popup
-                    nameCell.addEventListener('click', (e) => {
-                        showFullFilenamePopup(file.name);
-                    });
-                    row.appendChild(nameCell);
-
-                    // Size cell
-                    const sizeCell = document.createElement('td');
-                    sizeCell.textContent = file.size_formatted;
-                    row.appendChild(sizeCell);
-
-                    const cloudLabels = {
-                        pinned: 'Pinned',
-                        not_fully_local: 'Not fully local',
-                        evictable: 'Evictable'
-                    };
-                    row.appendChild(createTextCell(cloudLabels[file.cloud_state] || '—'));
-
-                    // Timestamp cells
-                    row.appendChild(createTextCell(formatTimestamp(file.created) || 'N/A'));
-                    row.appendChild(createTextCell(formatTimestamp(file.modified) || 'N/A'));
-                    row.appendChild(createTextCell(formatTimestamp(file.accessed) || 'N/A'));
-
-                    // Create Groups cell with links to add to default groups
-                    const groupsCell = document.createElement('td');
-                    const fullFilePath = currentPath === '/' ? `/${file.name}` : `${currentPath}/${file.name}`;
-                    const groupLinks = [];
-
-                    defaultGroups.forEach(group => {
-                        const link = document.createElement('a');
-                        link.href = '#';
-                        link.textContent = group;
-                        link.style.marginRight = '5px';
-                        link.addEventListener('click', (e) => {
-                            e.preventDefault();
-                            addItemToGroup(fullFilePath, 'f', group);
-                        });
-                        groupLinks.push(link);
-                    });
-
-                    if (groupLinks.length > 0) {
-                        groupsCell.appendChild(document.createTextNode('Add to: '));
-                        groupLinks.forEach((link, index) => {
-                            groupsCell.appendChild(link);
-                            if (index < groupLinks.length - 1) {
-                                groupsCell.appendChild(document.createTextNode(', '));
-                            }
-                        });
-                    } else {
-                        groupsCell.textContent = 'No groups available';
-                    }
-
-                    row.appendChild(groupsCell);
-
-                    filesTbody.appendChild(row);
-                });
-            }
-
-            // Render pagination
-            renderFilePagination(filteredFiles.length);
-        }
-
-        // Pagination functions
-        function renderDirectoryPagination(totalItems) {
-            const paginationContainer = document.getElementById('dirs-pagination');
-            const totalPages = Math.ceil(totalItems / dirsPerPage);
-
-            paginationContainer.innerHTML = '';
-
-            if (totalPages <= 1) return;
-
-            // Previous button
-            const prevLi = document.createElement('li');
-            prevLi.className = `page-item ${currentDirsPage === 1 ? 'disabled' : ''}`;
-            const prevLink = document.createElement('a');
-            prevLink.className = 'page-link';
-            prevLink.href = '#';
-            prevLink.textContent = 'Previous';
-            prevLink.addEventListener('click', function(e) {
-                e.preventDefault();
-                if (currentDirsPage > 1) {
-                    currentDirsPage--;
-                    renderDirectoryTable();
-                }
-            });
-            prevLi.appendChild(prevLink);
-            paginationContainer.appendChild(prevLi);
-
-            // Page numbers
-            const startPage = Math.max(1, currentDirsPage - 2);
-            const endPage = Math.min(totalPages, currentDirsPage + 2);
-
-            if (startPage > 1) {
-                const firstPage = createDirectoryPageLink(1);
-                paginationContainer.appendChild(firstPage);
-
-                if (startPage > 2) {
-                    const ellipsis = document.createElement('li');
-                    ellipsis.className = 'page-item disabled';
-                    ellipsis.innerHTML = '<span class="page-link">...</span>';
-                    paginationContainer.appendChild(ellipsis);
-                }
-            }
-
-            for (let i = startPage; i <= endPage; i++) {
-                const pageLink = createDirectoryPageLink(i);
-                paginationContainer.appendChild(pageLink);
-            }
-
-            if (endPage < totalPages) {
-                if (endPage < totalPages - 1) {
-                    const ellipsis = document.createElement('li');
-                    ellipsis.className = 'page-item disabled';
-                    ellipsis.innerHTML = '<span class="page-link">...</span>';
-                    paginationContainer.appendChild(ellipsis);
-                }
-
-                const lastPage = createDirectoryPageLink(totalPages);
-                paginationContainer.appendChild(lastPage);
-            }
-
-            // Next button
-            const nextLi = document.createElement('li');
-            nextLi.className = `page-item ${currentDirsPage === totalPages ? 'disabled' : ''}`;
-            const nextLink = document.createElement('a');
-            nextLink.className = 'page-link';
-            nextLink.href = '#';
-            nextLink.textContent = 'Next';
-            nextLink.addEventListener('click', function(e) {
-                e.preventDefault();
-                if (currentDirsPage < totalPages) {
-                    currentDirsPage++;
-                    renderDirectoryTable();
-                }
-            });
-            nextLi.appendChild(nextLink);
-            paginationContainer.appendChild(nextLi);
-        }
-
-        function renderFilePagination(totalItems) {
-            const paginationContainer = document.getElementById('files-pagination');
-            const totalPages = Math.ceil(totalItems / filesPerPage);
-
-            paginationContainer.innerHTML = '';
-
-            if (totalPages <= 1) return;
-
-            // Previous button
-            const prevLi = document.createElement('li');
-            prevLi.className = `page-item ${currentFilesPage === 1 ? 'disabled' : ''}`;
-            const prevLink = document.createElement('a');
-            prevLink.className = 'page-link';
-            prevLink.href = '#';
-            prevLink.textContent = 'Previous';
-            prevLink.addEventListener('click', function(e) {
-                e.preventDefault();
-                if (currentFilesPage > 1) {
-                    currentFilesPage--;
-                    renderFileTable();
-                }
-            });
-            prevLi.appendChild(prevLink);
-            paginationContainer.appendChild(prevLi);
-
-            // Page numbers
-            const startPage = Math.max(1, currentFilesPage - 2);
-            const endPage = Math.min(totalPages, currentFilesPage + 2);
-
-            if (startPage > 1) {
-                const firstPage = createFilePageLink(1);
-                paginationContainer.appendChild(firstPage);
-
-                if (startPage > 2) {
-                    const ellipsis = document.createElement('li');
-                    ellipsis.className = 'page-item disabled';
-                    ellipsis.innerHTML = '<span class="page-link">...</span>';
-                    paginationContainer.appendChild(ellipsis);
-                }
-            }
-
-            for (let i = startPage; i <= endPage; i++) {
-                const pageLink = createFilePageLink(i);
-                paginationContainer.appendChild(pageLink);
-            }
-
-            if (endPage < totalPages) {
-                if (endPage < totalPages - 1) {
-                    const ellipsis = document.createElement('li');
-                    ellipsis.className = 'page-item disabled';
-                    ellipsis.innerHTML = '<span class="page-link">...</span>';
-                    paginationContainer.appendChild(ellipsis);
-                }
-
-                const lastPage = createFilePageLink(totalPages);
-                paginationContainer.appendChild(lastPage);
-            }
-
-            // Next button
-            const nextLi = document.createElement('li');
-            nextLi.className = `page-item ${currentFilesPage === totalPages ? 'disabled' : ''}`;
-            const nextLink = document.createElement('a');
-            nextLink.className = 'page-link';
-            nextLink.href = '#';
-            nextLink.textContent = 'Next';
-            nextLink.addEventListener('click', function(e) {
-                e.preventDefault();
-                if (currentFilesPage < totalPages) {
-                    currentFilesPage++;
-                    renderFileTable();
-                }
-            });
-            nextLi.appendChild(nextLink);
-            paginationContainer.appendChild(nextLi);
-        }
-
-        // Helper functions to create page links
-        function createDirectoryPageLink(pageNumber) {
-            const li = document.createElement('li');
-            li.className = `page-item ${pageNumber === currentDirsPage ? 'active' : ''}`;
-
-            const link = document.createElement('a');
-            link.className = 'page-link';
-            link.href = '#';
-            link.textContent = pageNumber;
-            link.addEventListener('click', function(e) {
-                e.preventDefault();
-                currentDirsPage = pageNumber;
-                renderDirectoryTable();
-            });
-
-            li.appendChild(link);
-            return li;
-        }
-
-        function createFilePageLink(pageNumber) {
-            const li = document.createElement('li');
-            li.className = `page-item ${pageNumber === currentFilesPage ? 'active' : ''}`;
-
-            const link = document.createElement('a');
-            link.className = 'page-link';
-            link.href = '#';
-            link.textContent = pageNumber;
-            link.addEventListener('click', function(e) {
-                e.preventDefault();
-                currentFilesPage = pageNumber;
-                renderFileTable();
-            });
-
-            li.appendChild(link);
-            return li;
-        }
-    </script>
+    <script src="/static/js/common.js"></script>
+    <script src="/static/js/explorer.js"></script>
+    <script src="/static/js/scanner.js"></script>
+    <script src="/static/js/cleanup.js"></script>
+    <script src="/static/js/hashes.js"></script>
+    <script src="/static/js/tools.js"></script>
+    <script src="/static/js/app.js"></script>
 </body>
 </html>

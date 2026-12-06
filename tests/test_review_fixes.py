@@ -7,7 +7,8 @@ import pytest
 
 from conftest import select_all_files, wait_for_hash_task, wait_for_task, write_snapshot
 
-from fshub.api.explorer import get_filtered_files, load_snapshot_file, loaded_snapshots
+from fshub import index_db
+from fshub.api.explorer import get_filtered_files, load_snapshot_file
 from fshub.utils import snapshot_relative_path
 
 
@@ -151,12 +152,15 @@ def test_group_log_and_memory_agree_after_concurrent_writes(client, scanned_snap
     for t in threads:
         t.join()
 
-    in_memory = set(loaded_snapshots[scanned_snapshot]['groups']['g']['f'])
+    meta = index_db.get_snapshot_meta(scanned_snapshot)
+    in_db = {r['pattern'] for r in index_db.list_group_rules(meta['device_id'], 'g')}
     client.post('/api/v1/unload_snapshot', json={'filename': scanned_snapshot})
     client.post('/api/v1/load_snapshot', json={'filename': scanned_snapshot})
-    from_disk = set(loaded_snapshots[scanned_snapshot]['groups']['g']['f'])
+    # Force re-read from disk log
+    index_db.init_db()
+    from_disk = {r['pattern'] for r in index_db.list_group_rules(meta['device_id'], 'g')}
 
-    assert in_memory == from_disk
+    assert in_db == from_disk
 
 
 def test_windows_root_scan_is_related_to_every_drive(monkeypatch):
