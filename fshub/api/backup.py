@@ -195,6 +195,22 @@ def _copy_and_hash(source_path, dest_fileobj):
     return hasher.hexdigest()
 
 
+def _file_still_matches_snapshot(file_info):
+    """True when the file on disk still matches the audited snapshot's size & mtime."""
+    source_path = file_info.get('full_path')
+    if not source_path:
+        return False
+    expected_size = file_info.get('size')
+    expected_mtime = file_info.get('modified')
+    if expected_size is None or expected_mtime is None:
+        return False
+    try:
+        st = os.stat(source_path)
+    except OSError:
+        return False
+    return st.st_size == expected_size and int(st.st_mtime) == int(expected_mtime)
+
+
 def _prepare_backup(data, backup_type):
     snapshot_filename = data.get('snapshot_filename', '')
     target_path = data.get('target_path', '')
@@ -238,8 +254,14 @@ def _prepare_backup(data, backup_type):
             filter_out=filter_out,
             local_only=bool(data.get('local_only', True)),
         )
-        files_to_backup = report['unique'] + report['unhashed']
-        skipped_files = report['redundant']
+        files_to_backup = list(report['unique']) + list(report['unhashed'])
+        # Only skip a redundant file if the live file on disk still matches the
+        # audited snapshot's (size, mtime); modified files are backed up safely.
+        for candidate in report['redundant']:
+            if _file_still_matches_snapshot(candidate):
+                skipped_files.append(candidate)
+            else:
+                files_to_backup.append(candidate)
     else:
         files_to_backup = get_filtered_files(snapshot_filename, filter_in, filter_out)
 
@@ -411,9 +433,11 @@ def perform_zip_backup(task_id, files_to_backup, target_path, compress_level,
         total = len(files_to_backup)
         files_processed = 0
         zip_index = 0
+        cancelled = False
 
-        while files_processed < total:
+        while files_processed < total and not cancelled:
             zip_filename = os.path.join(target_path, f'{run_id}_{zip_index:03d}.zip')
+            pending_volume = []
 
             with zipfile.ZipFile(zip_filename, 'x', compression=zipfile.ZIP_DEFLATED,
                                  compresslevel=compress_level) as zipf:
@@ -421,8 +445,8 @@ def perform_zip_backup(task_id, files_to_backup, target_path, compress_level,
 
                 while files_processed < total:
                     if _task_status(task_id) == 'stopped':
-                        _update_task(task_id, status='cancelled')
-                        return
+                        cancelled = True
+                        break
 
                     source_path = files_to_backup[files_processed]['full_path']
 
@@ -450,12 +474,21 @@ def perform_zip_backup(task_id, files_to_backup, target_path, compress_level,
                         files_processed += 1
                         continue
 
-                    _record(task_id, log, source_path, zip_filename, file_size,
-                            file_hash=file_hash)
+                    pending_volume.append((source_path, file_size, file_hash))
                     chunk_size += file_size
                     files_processed += 1
 
+            # Publish successful replica records only after the ZIP archive has
+            # cleanly finalized its central directory on disk.
+            for source_path, file_size, file_hash in pending_volume:
+                _record(task_id, log, source_path, zip_filename, file_size,
+                        file_hash=file_hash)
+
             zip_index += 1
+
+        if cancelled:
+            _update_task(task_id, status='cancelled', current_file=None)
+            return
 
         _finish_task(task_id)
 
@@ -496,6 +529,8 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
                 ensure_within(target_path, dest_full_path, what='destination')
                 if os.path.islink(dest_full_path):
                     raise UnsafePathError(f'Destination is a symlink: {dest_full_path}')
+                if os.path.exists(dest_full_path) and os.path.samefile(source_path, dest_full_path):
+                    raise UnsafePathError(f'Destination is the same file as source: {dest_full_path}')
                 with open(dest_full_path, 'wb') as dst:
                     file_hash = _copy_and_hash(source_path, dst)
                 try:

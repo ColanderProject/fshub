@@ -374,3 +374,188 @@ def test_cross_device_search_and_media_registration(client, config, tmp_path):
     assert res['count'] == 1
     assert res['results'][0]['name'] == 'report.pdf'
     assert res['results'][0]['media_name'] == 'SanDisk 2TB'
+
+
+# --- PR #4 review regression tests ------------------------------------------
+
+
+def test_folder_backup_rejects_same_file_destination(client, config, tmp_path):
+    """Opening dest in 'wb' must not truncate a source file when dest == source."""
+    from fshub.utils import snapshot_relative_path
+
+    # Craft a source file inside target_path at the exact mirrored location.
+    target = tmp_path / 'mirror'
+    target.mkdir()
+    src = target / 'self.txt'
+    src.write_bytes(b'do-not-truncate-me')
+
+    # Pick a target_path where snapshot_relative_path(src) resolves back to src
+    # by placing src directly at target/<snapshot_relative_path>.
+    snap_os = 'Windows' if os.name == 'nt' else 'Linux'
+    rel = snapshot_relative_path(str(src), snap_os)
+    mirror_dest = target.joinpath(*rel.split('/'))
+    mirror_dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, mirror_dest)
+    except OSError:
+        return  # Hardlinks unavailable on this filesystem
+
+    snap = run_scan_to_snapshot(str(src.parent))['result_file']
+    client.post(f'/api/v1/group/{snap}/add_file',
+                json={'path': str(src), 'group_name': 'one'})
+
+    resp = client.post('/api/v1/backup/folder', json={
+        'snapshot_filename': snap,
+        'target_path': str(target),
+        'filter_in': ['one'],
+    })
+    assert resp.status_code == 200
+    status = wait_for_task(client, resp.get_json()['task_id'])
+    assert status['status'] == 'completed_with_errors'
+    assert status['failed_files'] == 1
+    assert src.read_bytes() == b'do-not-truncate-me'
+
+
+def test_hash_does_not_attach_newer_digest_to_stale_snapshot_mtime(client, tmp_path):
+    """If a file changes after scanning (even with identical size), its new digest
+    must be stored under the real on-disk mtime, not the stale snapshot's mtime."""
+    tree = _make_tree(tmp_path / 'stale_hash', {'doc.txt': b'version1'})
+    doc = tree / 'doc.txt'
+    old_mtime = 1700000100
+    os.utime(doc, (old_mtime, old_mtime))
+
+    snap = run_scan_to_snapshot(str(tree))['result_file']
+
+    # Overwrite with same-length different content and a newer mtime
+    doc.write_bytes(b'version2')
+    new_mtime = 1700000200
+    os.utime(doc, (new_mtime, new_mtime))
+
+    resp = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap})
+    status = wait_for_hash_task(client, resp.get_json()['task_id'])
+    assert status['status'] == 'completed'
+
+    # The stale snapshot's file row (mtime=old_mtime) must NOT be joined with version2's digest
+    audit = client.post('/api/v1/retire/analyze', json={'snapshot_filename': snap}).get_json()
+    assert audit['summary']['unhashed_files'] == 1
+    assert audit['summary']['unique_files'] == 0
+
+
+def test_dedup_backup_does_not_skip_file_modified_after_snapshot(client, config, tmp_path):
+    """A redundant file modified on disk after scanning must be backed up, not skipped."""
+    dev_a = _make_tree(tmp_path / 'devA2', {'shared.txt': b'identical-v1'})
+    dev_b = _make_tree(tmp_path / 'devB2', {'shared.txt': b'identical-v1'})
+    old_ts = 1700000100
+    os.utime(dev_a / 'shared.txt', (old_ts, old_ts))
+    os.utime(dev_b / 'shared.txt', (old_ts, old_ts))
+
+    snap_os = 'Windows' if os.name == 'nt' else 'Linux'
+    for fname, dev_id, name, folder in (
+        ('snapshot_1700000101_1_a2.jsonl.gz', 'dev-a2', 'Laptop', dev_a),
+        ('snapshot_1700000102_1_b2.jsonl.gz', 'dev-b2', 'NAS', dev_b),
+    ):
+        st = os.stat(folder / 'shared.txt')
+        write_snapshot(config, fname, [{
+            'p': str(folder), 'f': ['shared.txt'], 's': [st.st_size],
+            't': [[int(st.st_ctime), int(st.st_mtime), int(st.st_atime)]],
+            'c': [None], 'd': [], 'T': [],
+            'os_name': snap_os, 'device_id': dev_id, 'device_name': name, 'host_name': name,
+        }])
+        assert client.post('/api/v1/load_snapshot', json={'filename': fname}).status_code == 200
+        h = client.post('/api/v1/hash/calculate', json={'snapshot_filename': fname})
+        assert wait_for_hash_task(client, h.get_json()['task_id'])['status'] == 'completed'
+
+    # Modify devA's file after the snapshot/hash so it now holds new unbacked content
+    (dev_a / 'shared.txt').write_bytes(b'new-unique-v2-content')
+    new_ts = 1700000500
+    os.utime(dev_a / 'shared.txt', (new_ts, new_ts))
+
+    resp = client.post('/api/v1/backup/folder', json={
+        'snapshot_filename': 'snapshot_1700000101_1_a2.jsonl.gz',
+        'target_path': str(tmp_path / 'out'),
+        'skip_existing_replicas': True,
+        'dry_run': True,
+    })
+    assert resp.status_code == 200
+    data = resp.get_json()
+    assert data['files_found'] == 1
+    assert data['skipped_duplicates'] == 0
+
+
+def test_folder_backup_overwrite_invalidates_replaced_replica_hash(client, config, tmp_path):
+    """Overwriting a folder backup target invalidates the previous content's replica record."""
+    tree = _make_tree(tmp_path / 'overwrite_src', {'data.txt': b'content-v1'})
+    snap1 = run_scan_to_snapshot(str(tree))['result_file']
+    h1 = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap1})
+    v1_hash = wait_for_hash_task(client, h1.get_json()['task_id'])['result']['results'][0]['hash']
+
+    target = tmp_path / 'folder_bak'
+    b1 = client.post('/api/v1/backup/folder', json={
+        'snapshot_filename': snap1, 'target_path': str(target),
+        'backup_name': 'run1', 'backup_target_name': 'usb',
+    })
+    assert wait_for_task(client, b1.get_json()['task_id'])['status'] == 'completed'
+    assert len(client.get(f'/api/v1/replicas/{v1_hash}').get_json()['backup_copies']) == 1
+
+    # Update the file and overwrite the same folder backup target
+    (tree / 'data.txt').write_bytes(b'content-v2-updated')
+    snap2 = run_scan_to_snapshot(str(tree))['result_file']
+    h2 = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap2})
+    v2_hash = wait_for_hash_task(client, h2.get_json()['task_id'])['result']['results'][0]['hash']
+
+    b2 = client.post('/api/v1/backup/folder', json={
+        'snapshot_filename': snap2, 'target_path': str(target),
+        'backup_name': 'run2', 'backup_target_name': 'usb',
+    })
+    assert wait_for_task(client, b2.get_json()['task_id'])['status'] == 'completed'
+
+    # v1 was overwritten at that destination and must no longer count as a backup replica
+    assert len(client.get(f'/api/v1/replicas/{v1_hash}').get_json()['backup_copies']) == 0
+    assert len(client.get(f'/api/v1/replicas/{v2_hash}').get_json()['backup_copies']) == 1
+
+
+def test_zip_backup_does_not_publish_replicas_if_archive_close_fails(client, tmp_path, monkeypatch):
+    """If closing a ZIP archive fails, none of its entries may be logged as replicas."""
+    import zipfile
+    import fshub.api.backup as backup_module
+
+    tree = _make_tree(tmp_path / 'zip_fail', {'a.txt': b'payload-a'})
+    snap = run_scan_to_snapshot(str(tree))['result_file']
+    h = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap})
+    file_hash = wait_for_hash_task(client, h.get_json()['task_id'])['result']['results'][0]['hash']
+
+    real_zip = zipfile.ZipFile
+
+    class FailingCloseZip(real_zip):
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            super().__exit__(exc_type, exc_val, exc_tb)
+            raise OSError('simulated central directory write failure')
+
+    monkeypatch.setattr(backup_module.zipfile, 'ZipFile', FailingCloseZip)
+
+    resp = client.post('/api/v1/backup/zip', json={
+        'snapshot_filename': snap, 'target_path': str(tmp_path / 'zips'),
+    })
+    status = wait_for_task(client, resp.get_json()['task_id'])
+    assert status['status'] == 'error'
+    assert client.get(f'/api/v1/replicas/{file_hash}').get_json()['backup_copies'] == []
+
+
+def test_inode_dedup_distinguishes_volumes_and_preserves_live_records():
+    """Same inode on different volumes counts separately; aggregates don't mutate records."""
+    records = [
+        {'p': '/', 'f': [], 's': [], 't': [], 'c': [], 'i': [], 'l': [], 'v': [],
+         'd': ['C:', 'D:'], 'T': [[0, 0, 0], [0, 0, 0]], 'os_name': 'Windows'},
+        {'p': 'C:\\', 'f': ['a.bin'], 's': [1000], 't': [[0, 10, 0]], 'c': [None],
+         'i': [999], 'l': [2], 'v': [101], 'd': [], 'T': [], 'S': 12345},
+        {'p': 'D:\\', 'f': ['b.bin'], 's': [1000], 't': [[0, 20, 0]], 'c': [None],
+         'i': [999], 'l': [2], 'v': [202], 'd': [], 'T': [], 'S': 67890},
+    ]
+    _idx, _par, dups, totals = index_db.compute_snapshot_aggregates(records, 'Windows')
+    assert dups == set()
+    # Root unique_local_size is 2000 (not 1000) because the two inodes are on different volumes
+    assert totals[0][4] == 2000
+    # Original records were NOT mutated in place
+    assert records[1]['S'] == 12345
+    assert records[2]['S'] == 67890
+

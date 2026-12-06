@@ -277,7 +277,7 @@ def _read_snapshot_file_records(snapshot_filename, progress_cb=None):
             vals = rec.get(field, [])
             if not isinstance(vals, list) or not all(isinstance(v, str) for v in vals):
                 raise ValueError(f'snapshot field {field!r} must be a list of strings')
-        for field in ('s', 't', 'T', 'c', 'i', 'l'):
+        for field in ('s', 't', 'T', 'c', 'i', 'l', 'v'):
             if not isinstance(rec.get(field, []), list):
                 raise ValueError(f'snapshot field {field!r} must be a list')
         return rec
@@ -317,14 +317,15 @@ def _read_snapshot_file_records(snapshot_filename, progress_cb=None):
 
 
 def compute_snapshot_aggregates(records, snapshot_os=None):
-    """Compute bottom-up totals (total, local, hardlink-deduped local, max_mtime).
+    """Compute bottom-up totals without mutating ``records``.
 
-    Mutates each record in-place adding ``S``, ``C``, ``LS``, ``LC``, ``US``,
-    ``MM`` (subtree max_mtime), and returns ``(path_index, parent_of, dup_flags)``.
-    ``dup_flags`` maps ``(dir_idx, file_idx)`` -> bool for hardlink duplicates.
+    Returns ``(path_index, parent_of, hardlink_dups, totals)`` where
+    ``totals[i]`` is ``[S, C, LS, LC, US, MM]`` for ``records[i]`` and
+    ``hardlink_dups`` is the set of ``(dir_idx, file_idx)`` pairs that share
+    an already-counted ``(volume, inode)``.
     """
     if not records:
-        return {}, {}, set()
+        return {}, {}, set(), []
 
     if snapshot_os is None:
         snapshot_os = records[0].get('os_name') or 'Linux'
@@ -332,6 +333,7 @@ def compute_snapshot_aggregates(records, snapshot_os=None):
     path_index = {rec['p']: i for i, rec in enumerate(records)}
     seen_inodes = set()
     hardlink_dups = set()
+    totals = []
 
     for dir_idx, rec in enumerate(records):
         files = rec.get('f', [])
@@ -340,6 +342,13 @@ def compute_snapshot_aggregates(records, snapshot_os=None):
         times = rec.get('t', [])
         inodes = rec.get('i', [])
         nlinks = rec.get('l', [])
+        devs = rec.get('v', [])
+        path_str = rec['p']
+        fallback_vol = (
+            path_str[:2].upper()
+            if snapshot_os == 'Windows' and len(path_str) >= 2 and path_str[1] == ':'
+            else ''
+        )
 
         total_s = 0
         local_s = 0
@@ -353,6 +362,7 @@ def compute_snapshot_aggregates(records, snapshot_os=None):
             mt = times[fi][1] if fi < len(times) and times[fi] and len(times[fi]) > 1 else 0
             ino = inodes[fi] if fi < len(inodes) else None
             nl = nlinks[fi] if fi < len(nlinks) else 1
+            vol = devs[fi] if fi < len(devs) and devs[fi] else fallback_vol
 
             total_s += sz
             if mt and mt > max_mtime:
@@ -364,20 +374,16 @@ def compute_snapshot_aggregates(records, snapshot_os=None):
                 local_c += 1
                 is_dup = False
                 if ino and nl and nl > 1:
-                    if ino in seen_inodes:
+                    inode_key = (vol, ino)
+                    if inode_key in seen_inodes:
                         is_dup = True
                         hardlink_dups.add((dir_idx, fi))
                     else:
-                        seen_inodes.add(ino)
+                        seen_inodes.add(inode_key)
                 if not is_dup:
                     unique_local_s += sz
 
-        rec['S'] = total_s
-        rec['C'] = len(files)
-        rec['LS'] = local_s
-        rec['LC'] = local_c
-        rec['US'] = unique_local_s
-        rec['MM'] = max_mtime
+        totals.append([total_s, len(files), local_s, local_c, unique_local_s, max_mtime])
 
     parent_of = {}
     for i, rec in enumerate(records):
@@ -405,17 +411,17 @@ def compute_snapshot_aggregates(records, snapshot_os=None):
         parent_idx = parent_of.get(idx)
         if parent_idx is None:
             continue
-        parent = records[parent_idx]
-        child = records[idx]
-        parent['S'] += child['S']
-        parent['C'] += child['C']
-        parent['LS'] += child['LS']
-        parent['LC'] += child['LC']
-        parent['US'] += child['US']
-        if child['MM'] > parent['MM']:
-            parent['MM'] = child['MM']
+        pt = totals[parent_idx]
+        ct = totals[idx]
+        pt[0] += ct[0]
+        pt[1] += ct[1]
+        pt[2] += ct[2]
+        pt[3] += ct[3]
+        pt[4] += ct[4]
+        if ct[5] > pt[5]:
+            pt[5] = ct[5]
 
-    return path_index, parent_of, hardlink_dups
+    return path_index, parent_of, hardlink_dups, totals
 
 
 def refresh_active_snapshots(con=None):
@@ -505,7 +511,7 @@ def index_snapshot_records(snapshot_filename, records, file_mtime=0, file_size=0
     if progress_cb:
         progress_cb('computing_totals', len(records), len(records), 65)
 
-    path_index, parent_of, hardlink_dups = compute_snapshot_aggregates(records, snapshot_os)
+    path_index, parent_of, hardlink_dups, totals = compute_snapshot_aggregates(records, snapshot_os)
 
     # Map dir path -> timestamps from parent's 'T' array
     dir_timestamps = {}
@@ -518,11 +524,8 @@ def index_snapshot_records(snapshot_filename, records, file_mtime=0, file_size=0
                 dir_timestamps[child_p] = t_arr[idx]
 
     total_dirs = len(records)
-    total_files = root.get('C', 0) if records else 0
-    total_size = root.get('S', 0) if records else 0
-    local_files = root.get('LC', 0) if records else 0
-    local_size = root.get('LS', 0) if records else 0
-    unique_local_size = root.get('US', 0) if records else 0
+    root_t = totals[0] if totals else [0, 0, 0, 0, 0, 0]
+    total_size, total_files, local_size, local_files, unique_local_size, _root_mm = root_t
 
     with _write_lock:
         con = _connect()
@@ -553,6 +556,7 @@ def index_snapshot_records(snapshot_filename, records, file_mtime=0, file_size=0
                 parent_idx = parent_of.get(di)
                 parent_p = records[parent_idx]['p'] if parent_idx is not None else None
                 dt = dir_timestamps.get(p) or [None, None, None]
+                t_s, t_c, t_ls, t_lc, t_us, t_mm = totals[di]
                 dir_batch.append((
                     snapshot_id,
                     p,
@@ -561,12 +565,12 @@ def index_snapshot_records(snapshot_filename, records, file_mtime=0, file_size=0
                     dt[0] if len(dt) > 0 else None,
                     dt[1] if len(dt) > 1 else None,
                     dt[2] if len(dt) > 2 else None,
-                    rec.get('MM', 0),
-                    rec.get('S', 0),
-                    rec.get('C', 0),
-                    rec.get('LS', 0),
-                    rec.get('LC', 0),
-                    rec.get('US', 0),
+                    t_mm,
+                    t_s,
+                    t_c,
+                    t_ls,
+                    t_lc,
+                    t_us,
                     len(rec.get('f', [])),
                     len(rec.get('d', [])),
                 ))
@@ -1305,7 +1309,12 @@ def lookup_cached_hashes(device_id, algorithm='sha256'):
 # --- Backup logs ingestion --------------------------------------------------
 
 def sync_backups_from_disk():
-    """Ingest ``backups/*.jl`` logs into ``backup_copies`` for replica accounting."""
+    """Ingest ``backups/*.jl`` logs into ``backup_copies`` for replica accounting.
+
+    Folder backups overwrite destination paths in place, so logs are replayed
+    in chronological order and newer folder writes replace any older replica
+    record at the same ``dest_path``.
+    """
     init_db()
     backup_dir = get_config().backup_log_dir
     try:
@@ -1316,6 +1325,7 @@ def sync_backups_from_disk():
     with _write_lock:
         con = _connect()
         try:
+            changed = []
             for name in names:
                 full = os.path.join(backup_dir, name)
                 try:
@@ -1327,9 +1337,19 @@ def sync_backups_from_disk():
                     'SELECT mtime, size FROM synced_sources WHERE source_key = ?',
                     (key,),
                 ).fetchone()
-                if prev and prev['mtime'] == st.st_mtime and prev['size'] == st.st_size:
-                    continue
+                if not prev or prev['mtime'] != st.st_mtime or prev['size'] != st.st_size:
+                    changed.append((name, full, st))
 
+            if not changed:
+                return
+
+            parsed = []
+            for name in names:
+                full = os.path.join(backup_dir, name)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
                 meta = None
                 rows = []
                 try:
@@ -1350,12 +1370,26 @@ def sync_backups_from_disk():
                                 rows.append(obj)
                 except OSError:
                     continue
+                if meta is not None:
+                    parsed.append((int(meta.get('timestamp') or 0), st.st_mtime, name, st, meta, rows))
 
-                if meta is None:
-                    continue
+            parsed.sort(key=lambda item: (item[0], item[1], item[2]))
+            con.execute('DELETE FROM backup_copies')
+
+            for _ts, _mtime, name, st, meta, rows in parsed:
                 run_id = meta.get('run_id') or name
-                con.execute('DELETE FROM backup_copies WHERE run_id = ?', (run_id,))
+                backup_type = meta.get('backup_type', 'folder')
                 if rows:
+                    if backup_type == 'folder':
+                        # Overwriting a folder destination invalidates any older
+                        # content previously stored at the same path.
+                        for r in rows:
+                            dest = r.get('dest_path', '')
+                            if dest:
+                                con.execute(
+                                    "DELETE FROM backup_copies WHERE backup_type = 'folder' AND dest_path = ?",
+                                    (dest,),
+                                )
                     con.executemany('''
                         INSERT INTO backup_copies (
                             run_id, backup_name, target_name, target_path, backup_type,
@@ -1368,7 +1402,7 @@ def sync_backups_from_disk():
                             meta.get('backup_name', 'backup'),
                             meta.get('backup_target_name', 'backup_target'),
                             meta.get('target_path', ''),
-                            meta.get('backup_type', 'folder'),
+                            backup_type,
                             meta.get('source_device_id', ''),
                             meta.get('snapshot', ''),
                             r.get('src_path', ''),
@@ -1385,7 +1419,7 @@ def sync_backups_from_disk():
                     INSERT INTO synced_sources (source_key, mtime, size)
                     VALUES (?, ?, ?)
                     ON CONFLICT(source_key) DO UPDATE SET mtime=excluded.mtime, size=excluded.size
-                ''', (key, st.st_mtime, st.st_size))
+                ''', (f'backup:{name}', st.st_mtime, st.st_size))
             con.commit()
         finally:
             con.close()

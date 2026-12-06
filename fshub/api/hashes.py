@@ -65,6 +65,28 @@ def calculate_file_hash(file_path, algorithm='sha256', stop_event=None):
     return hash_func.hexdigest(), None
 
 
+def _hash_one_with_stat(path, algorithm, stop_event=None):
+    """Hash ``path`` and capture consistent ``(size, mtime)`` around the read."""
+    try:
+        st_before = os.stat(path)
+    except OSError as e:
+        return path, (None, str(e), None, None)
+
+    digest, error = calculate_file_hash(path, algorithm, stop_event=stop_event)
+    if error:
+        return path, (None, error, None, None)
+
+    try:
+        st_after = os.stat(path)
+    except OSError as e:
+        return path, (None, str(e), None, None)
+
+    if st_before.st_size != st_after.st_size or int(st_before.st_mtime) != int(st_after.st_mtime):
+        return path, (None, 'File modified while hashing', None, None)
+
+    return path, (digest, None, st_after.st_size, int(st_after.st_mtime))
+
+
 def _hash_files(file_paths, algorithm, stop_event=None, on_done=None):
     """Hash paths with at most ``MAX_WORKERS`` futures queued per task."""
     results = []
@@ -74,8 +96,8 @@ def _hash_files(file_paths, algorithm, stop_event=None, on_done=None):
 
     def work(path):
         if stop_event is not None and stop_event.is_set():
-            return path, (None, 'cancelled')
-        return path, calculate_file_hash(path, algorithm, stop_event=stop_event)
+            return path, (None, 'cancelled', None, None)
+        return _hash_one_with_stat(path, algorithm, stop_event=stop_event)
 
     def submit_one():
         if stop_event is not None and stop_event.is_set():
@@ -95,7 +117,17 @@ def _hash_files(file_paths, algorithm, stop_event=None, on_done=None):
         done, _not_done = wait(tuple(pending), return_when=FIRST_COMPLETED)
         for future in done:
             index = pending.pop(future)
-            path, (file_hash, error) = future.result()
+            path, outcome = future.result()
+            if len(outcome) == 4:
+                file_hash, error, sz, mt = outcome
+            else:
+                # Tolerate simplified 2-tuples from mocked test pools.
+                file_hash, error = outcome
+                try:
+                    st = os.stat(path)
+                    sz, mt = st.st_size, int(st.st_mtime)
+                except OSError:
+                    sz, mt = None, None
             if error == 'cancelled':
                 continue
             if error:
@@ -104,13 +136,6 @@ def _hash_files(file_paths, algorithm, stop_event=None, on_done=None):
                 if on_done:
                     on_done(None, item)
             else:
-                try:
-                    st = os.stat(path)
-                    sz = st.st_size
-                    mt = int(st.st_mtime)
-                except OSError:
-                    sz = None
-                    mt = 0
                 item = {
                     'file_path': path,
                     'hash': file_hash,
@@ -344,19 +369,22 @@ def _execute_persistent_hash(task_id, stop_event, data, only_size_collisions=Fal
         if ok_item is not None:
             fp = ok_item['file_path']
             fmeta = meta_by_path.get(fp, {})
-            sz = ok_item['size'] if ok_item['size'] is not None else fmeta.get('size', 0)
-            mt = int(fmeta.get('modified') or ok_item.get('mtime') or 0)
+            # Persist the real on-disk (size, mtime) verified around the hash read,
+            # never attaching a newer file's digest to an older snapshot's mtime.
+            sz = ok_item['size']
+            mt = ok_item['mtime']
             state_counter['hashed_bytes'] += sz or 0
-            with persist_lock:
-                pending_persist.append({
-                    'full_path': fp,
-                    'size': sz or 0,
-                    'mtime': mt,
-                    'algorithm': algorithm,
-                    'quick_hash': fmeta.get('_quick_hash'),
-                    'full_hash': ok_item['hash'],
-                })
-            flush_batch(force=False)
+            if sz is not None and mt is not None:
+                with persist_lock:
+                    pending_persist.append({
+                        'full_path': fp,
+                        'size': sz,
+                        'mtime': int(mt),
+                        'algorithm': algorithm,
+                        'quick_hash': fmeta.get('_quick_hash'),
+                        'full_hash': ok_item['hash'],
+                    })
+                flush_batch(force=False)
             current = fp
         else:
             state_counter['failed'] += 1

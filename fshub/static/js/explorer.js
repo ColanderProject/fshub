@@ -16,12 +16,18 @@ const ExplorerState = {
     filesSortDirection: 'desc',
     liveAutoRefresh: true,
     liveScanId: null,
+    loadSeq: 0,
+    liveBootTimer: null,
 };
 
 function stopLiveExplorerRefresh() {
     if (FSHUB.liveRefreshTimer) {
         clearInterval(FSHUB.liveRefreshTimer);
         FSHUB.liveRefreshTimer = null;
+    }
+    if (ExplorerState.liveBootTimer) {
+        clearTimeout(ExplorerState.liveBootTimer);
+        ExplorerState.liveBootTimer = null;
     }
 }
 
@@ -174,7 +180,7 @@ async function loadSnapshots() {
         updateSnapshotStatus(target.filename, true, Boolean(target.scanning));
         if (changed) {
             await getFirstPathAndLoad(FSHUB.currentSnapshot);
-            if (!target.scanning) await loadGroups(FSHUB.currentSnapshot);
+            if (!target.scanning) await loadGroupsForTab('explorer', FSHUB.currentSnapshot);
         }
     } else {
         loadBtn.style.display = 'inline-block';
@@ -198,7 +204,7 @@ async function openSnapshotInExplorer(snapshotFilename, targetPath = null) {
         } else {
             await getFirstPathAndLoad(snapshotFilename);
         }
-        if (!snap.scanning) await loadGroups(snapshotFilename);
+        if (!snap.scanning) await loadGroupsForTab('explorer', snapshotFilename);
     } else {
         document.getElementById('load-snapshot-btn').style.display = 'inline-block';
         updateSnapshotStatus(snapshotFilename, false, false);
@@ -228,7 +234,7 @@ async function handleSnapshotChange() {
         if (changed) {
             FSHUB.pathHistory = [];
             await getFirstPathAndLoad(FSHUB.currentSnapshot);
-            if (!isScanning) await loadGroups(FSHUB.currentSnapshot);
+            if (!isScanning) await loadGroupsForTab('explorer', FSHUB.currentSnapshot);
         }
     } else {
         loadBtn.style.display = 'inline-block';
@@ -320,7 +326,7 @@ async function loadSelectedSnapshot() {
             select.value = selectedValue;
             updateSnapshotStatus(selectedValue, true, false);
             await getFirstPathAndLoad(selectedValue);
-            await loadGroups(selectedValue);
+            await loadGroupsForTab('explorer', selectedValue);
         } else {
             alert('Failed to load snapshot: ' + (data.error || 'Unknown error'));
         }
@@ -374,21 +380,58 @@ async function setSelectedSnapshotActive() {
     await loadSnapshots();
 }
 
+function showLiveWaitingBanner(snapshot) {
+    const scanId = snapshot.slice('live:'.length);
+    ExplorerState.liveScanId = scanId;
+    const banner = document.getElementById('live-scan-banner');
+    const textEl = document.getElementById('live-scan-banner-text');
+    if (banner) banner.style.display = 'flex';
+    if (textEl) textEl.textContent = '正在扫描中，正在等待首批目录结果…';
+}
+
 async function getFirstPathAndLoad(snapshot) {
+    const seq = ++ExplorerState.loadSeq;
+    const isLive = String(snapshot).startsWith('live:');
+    if (isLive) {
+        resetExplorerView();
+        showLiveWaitingBanner(snapshot);
+    }
+
     const params = new URLSearchParams({ snapshot, index: 0 });
-    const { ok, data } = await apiJson(`/api/v1/getPath?${params}`);
+    const { ok, status, data } = await apiJson(`/api/v1/getPath?${params}`);
+    if (seq !== ExplorerState.loadSeq || FSHUB.currentSnapshot !== snapshot) return;
+
     if (ok && data.current_path) {
         await loadPath(snapshot, data.current_path, { recordHistory: false });
-    } else {
+        return;
+    }
+
+    if (isLive) {
+        const scanId = snapshot.slice('live:'.length);
+        // Check if scan is still running; retry once per second until the root record lands.
+        const stResp = await apiJson(`/api/v1/scan/${encodeURIComponent(scanId)}`);
+        if (seq !== ExplorerState.loadSeq || FSHUB.currentSnapshot !== snapshot) return;
+        if (stResp.ok && stResp.data.status === 'running') {
+            ExplorerState.liveBootTimer = setTimeout(() => {
+                if (FSHUB.currentSnapshot === snapshot) {
+                    getFirstPathAndLoad(snapshot);
+                }
+            }, 1000);
+        } else {
+            await loadSnapshots();
+        }
+        return;
+    }
+
+    if (status !== 404) {
         await loadPath(snapshot, '/', { recordHistory: false });
     }
 }
 
 async function loadPath(snapshot, path, { recordHistory = true, silent = false } = {}) {
     if (!snapshot) return false;
-    if (recordHistory && FSHUB.currentPath !== path) {
-        FSHUB.pathHistory.push(FSHUB.currentPath);
-    }
+    const seq = ++ExplorerState.loadSeq;
+    const prevPath = FSHUB.currentPath;
 
     const filterSelect = document.getElementById('filter-select');
     const filterOutSelect = document.getElementById('filter-out-select');
@@ -411,9 +454,17 @@ async function loadPath(snapshot, path, { recordHistory = true, silent = false }
     if (filterOut.length) params.append('filter_out', JSON.stringify(filterOut));
 
     const { ok, data } = await apiJson(`/api/v1/getPath?${params}`);
+    // Discard stale responses superseded by a newer navigation or snapshot switch.
+    if (seq !== ExplorerState.loadSeq || FSHUB.currentSnapshot !== snapshot) {
+        return false;
+    }
     if (!ok) {
         if (!silent) console.error('Failed to load path:', data.error);
         return false;
+    }
+
+    if (recordHistory && prevPath !== data.current_path) {
+        FSHUB.pathHistory.push(prevPath);
     }
 
     FSHUB.currentPath = data.current_path;

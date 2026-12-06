@@ -11,6 +11,7 @@ import gzip
 import json
 import os
 import platform
+import stat as stat_mod
 import string
 import threading
 import time
@@ -27,6 +28,7 @@ _FILE_ATTRIBUTE_PINNED = 0x00080000
 _FILE_ATTRIBUTE_UNPINNED = 0x00100000
 _FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_IO_REPARSE_TAG_MOUNT_POINT = getattr(stat_mod, 'IO_REPARSE_TAG_MOUNT_POINT', 0xA0000003)
 
 
 def get_cloud_state(stat_result):
@@ -61,6 +63,13 @@ def _is_reparse_dir(entry):
                 return is_junction(entry.path)
             except OSError:
                 return True
+        # Python 3.8-3.11 fallback: inspect the reparse tag directly so
+        # mount-point junctions are skipped while OneDrive cloud roots stay intact.
+        try:
+            st = os.lstat(entry.path)
+            return getattr(st, 'st_reparse_tag', 0) == _IO_REPARSE_TAG_MOUNT_POINT
+        except OSError:
+            return True
     return False
 
 
@@ -157,6 +166,13 @@ class LiveScanTree:
         times = path_obj.get('t', [])
         inodes = path_obj.get('i', [])
         nlinks = path_obj.get('l', [])
+        devs = path_obj.get('v', [])
+        path_str = path_obj.get('p', '')
+        fallback_vol = (
+            path_str[:2].upper()
+            if self.os_name == 'Windows' and len(path_str) >= 2 and path_str[1] == ':'
+            else ''
+        )
 
         delta_s = 0
         delta_c = len(files)
@@ -171,6 +187,7 @@ class LiveScanTree:
             mt = times[fi][1] if fi < len(times) and times[fi] and len(times[fi]) > 1 else 0
             ino = inodes[fi] if fi < len(inodes) else None
             nl = nlinks[fi] if fi < len(nlinks) else 1
+            vol = devs[fi] if fi < len(devs) and devs[fi] else fallback_vol
 
             delta_s += sz
             if mt and mt > max_mtime:
@@ -180,10 +197,11 @@ class LiveScanTree:
                 delta_lc += 1
                 is_dup = False
                 if ino and nl and nl > 1:
-                    if ino in self._seen_inodes:
+                    inode_key = (vol, ino)
+                    if inode_key in self._seen_inodes:
                         is_dup = True
                     else:
-                        self._seen_inodes.add(ino)
+                        self._seen_inodes.add(inode_key)
                 if not is_dup:
                     delta_us += sz
 
@@ -326,6 +344,7 @@ def _scan_bfs(roots, counters, result_callback=None, skip_prefixes=None,
             'c': [],
             'i': [],
             'l': [],
+            'v': [],
         }
 
         child_dirs_to_enqueue = []
@@ -370,8 +389,9 @@ def _scan_bfs(roots, counters, result_callback=None, skip_prefixes=None,
                             stat = _stat_entry(entry)
                             st_ino = getattr(stat, 'st_ino', 0) or 0
                             st_nlink = getattr(stat, 'st_nlink', 1) or 1
+                            st_dev = getattr(stat, 'st_dev', 0) or 0
                             # On Windows, DirEntry.stat() uses FindFirstFile data
-                            # where st_ino/st_nlink are 0. Query os.stat() only for
+                            # where st_ino/st_nlink/st_dev are 0. Query os.stat() only for
                             # non-trivial files (>= 4KB) when st_ino is missing so
                             # NTFS hardlink dedup stays accurate without stalling on
                             # millions of tiny files.
@@ -380,6 +400,7 @@ def _scan_bfs(roots, counters, result_callback=None, skip_prefixes=None,
                                     full_stat = os.stat(entry_path, follow_symlinks=False)
                                     st_ino = getattr(full_stat, 'st_ino', 0) or 0
                                     st_nlink = getattr(full_stat, 'st_nlink', 1) or 1
+                                    st_dev = getattr(full_stat, 'st_dev', 0) or 0
                                 except OSError:
                                     pass
                             path_obj['f'].append(entry.name)
@@ -392,6 +413,7 @@ def _scan_bfs(roots, counters, result_callback=None, skip_prefixes=None,
                             ])
                             path_obj['i'].append(st_ino)
                             path_obj['l'].append(st_nlink)
+                            path_obj['v'].append(st_dev)
                             counters['scanned_count'] += 1
                             counters['scanned_size'] += stat.st_size
                         except OSError as e:
@@ -411,7 +433,7 @@ def _scan_bfs(roots, counters, result_callback=None, skip_prefixes=None,
         # Sort entries deterministically for cleaner browsing & reproducible tests
         if path_obj['f']:
             order = sorted(range(len(path_obj['f'])), key=lambda k: path_obj['f'][k])
-            for key in ('f', 's', 'c', 't', 'i', 'l'):
+            for key in ('f', 's', 'c', 't', 'i', 'l', 'v'):
                 path_obj[key] = [path_obj[key][k] for k in order]
 
         if path_obj['d']:

@@ -14,8 +14,14 @@ function updateDupSelectionCount() {
     }
 }
 
+function selectedHashAlgorithm() {
+    return document.getElementById('hash-algorithm-select')?.value || 'sha256';
+}
+
 async function loadHashCoverage() {
-    const { ok, data } = await apiJson('/api/v1/hash/coverage');
+    const algorithm = selectedHashAlgorithm();
+    const params = new URLSearchParams({ algorithm });
+    const { ok, data } = await apiJson(`/api/v1/hash/coverage?${params}`);
     if (!ok) return;
     const tbody = document.getElementById('hash-coverage-tbody');
     if (!tbody) return;
@@ -181,8 +187,10 @@ async function loadPersistedDuplicates() {
     const scope = document.getElementById('dup-scope-select').value;
     const snapshot = document.getElementById('dup-snapshot-select').value;
     const minMb = Number(document.getElementById('dup-min-mb').value || 0);
+    const algorithm = selectedHashAlgorithm();
     const params = new URLSearchParams({
         scope,
+        algorithm,
         min_size: String(Math.max(0, Math.floor(minMb * 1024 * 1024))),
         limit: '100',
     });
@@ -279,6 +287,9 @@ async function loadPersistedDuplicates() {
 function initHashesTab() {
     document.getElementById('hash-start-all-btn').addEventListener('click', () => startHashJob('calculate'));
     document.getElementById('hash-start-dups-btn').addEventListener('click', () => startHashJob('duplicates'));
+    document.getElementById('hash-algorithm-select').addEventListener('change', () => {
+        loadHashCoverage();
+    });
     document.getElementById('hash-refresh-btn').addEventListener('click', () => {
         loadHashCoverage();
         loadHashTasks();

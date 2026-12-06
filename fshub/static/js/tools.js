@@ -341,33 +341,58 @@ async function performSearch() {
 
 // ---------------- Device-scoped Groups & Rules ----------------
 
-async function loadGroups(snapshot) {
-    if (!snapshot || snapshot.startsWith('live:')) return;
-    const { ok, data } = await apiJson(`/api/v1/groups/${encodeURIComponent(snapshot)}`);
-    if (!ok) return;
-    FSHUB.allGroups = data.groups || [];
+const TAB_GROUP_SELECTS = {
+    explorer: ['filter-select', 'filter-out-select'],
+    backup: ['backup-filter-in-select', 'backup-filter-out-select'],
+    retire: ['retire-filter-in-select', 'retire-filter-out-select'],
+};
 
-    const fillSelect = (id) => {
+const _tabGroupSeq = { explorer: 0, backup: 0, retire: 0 };
+
+function _fillGroupSelects(selectIds, groups, preserveSelection = true) {
+    selectIds.forEach((id) => {
         const el = document.getElementById(id);
         if (!el) return;
-        const selected = new Set(Array.from(el.selectedOptions).map((o) => o.value));
+        const selected = preserveSelection
+            ? new Set(Array.from(el.selectedOptions).map((o) => o.value))
+            : new Set();
         el.innerHTML = '';
-        FSHUB.allGroups.forEach((g) => {
+        groups.forEach((g) => {
             const opt = document.createElement('option');
             opt.value = g.name;
             opt.textContent = `${g.name} (${g.total_count})`;
             opt.selected = selected.has(g.name);
             el.appendChild(opt);
         });
-    };
+    });
+}
 
-    [
-        'filter-select', 'filter-out-select',
-        'backup-filter-in-select', 'backup-filter-out-select',
-        'retire-filter-in-select', 'retire-filter-out-select',
-    ].forEach(fillSelect);
+async function loadGroupsForTab(tabName, snapshot, { preserveSelection = true } = {}) {
+    const selectIds = TAB_GROUP_SELECTS[tabName] || [];
+    const seq = (_tabGroupSeq[tabName] = (_tabGroupSeq[tabName] || 0) + 1);
 
-    renderGroupsList();
+    if (!snapshot || snapshot.startsWith('live:')) {
+        _fillGroupSelects(selectIds, [], false);
+        if (tabName === 'explorer') {
+            FSHUB.allGroups = [];
+            renderGroupsList();
+        }
+        return;
+    }
+
+    const { ok, data } = await apiJson(`/api/v1/groups/${encodeURIComponent(snapshot)}`);
+    if (!ok || seq !== _tabGroupSeq[tabName]) return;
+
+    const groups = data.groups || [];
+    _fillGroupSelects(selectIds, groups, preserveSelection);
+    if (tabName === 'explorer') {
+        FSHUB.allGroups = groups;
+        renderGroupsList();
+    }
+}
+
+async function loadGroups(snapshot) {
+    await loadGroupsForTab('explorer', snapshot);
 }
 
 function renderGroupsList() {
@@ -642,6 +667,7 @@ async function runRetirementAudit() {
         document.getElementById('backup-snapshot-select').value = snapshot;
         document.getElementById('backup-skip-replicas').checked = true;
         activateTab('backup-tab');
+        loadGroupsForTab('backup', snapshot, { preserveSelection: false });
     });
     actionBar.appendChild(goBackupBtn);
     out.appendChild(actionBar);
@@ -881,7 +907,7 @@ function initOtherTabs() {
         renderGroupModalRows();
     });
     document.getElementById('groups-tab').addEventListener('shown.bs.tab', () => {
-        if (FSHUB.currentSnapshot) loadGroups(FSHUB.currentSnapshot);
+        if (FSHUB.currentSnapshot) loadGroupsForTab('explorer', FSHUB.currentSnapshot);
         renderDefaultGroups();
     });
 
@@ -889,10 +915,11 @@ function initOtherTabs() {
     document.getElementById('retire-analyze-btn').addEventListener('click', runRetirementAudit);
     document.getElementById('retire-tab').addEventListener('shown.bs.tab', () => {
         syncAllSnapshotDropdowns();
-        if (FSHUB.currentSnapshot) loadGroups(FSHUB.currentSnapshot);
+        const snap = document.getElementById('retire-snapshot-select').value;
+        loadGroupsForTab('retire', snap);
     });
     document.getElementById('retire-snapshot-select').addEventListener('change', (e) => {
-        if (e.target.value) loadGroups(e.target.value);
+        loadGroupsForTab('retire', e.target.value, { preserveSelection: false });
     });
 
     // Backup
@@ -916,10 +943,11 @@ function initOtherTabs() {
     document.getElementById('stop-backup').addEventListener('click', stopBackup);
     document.getElementById('backup-tab').addEventListener('shown.bs.tab', () => {
         syncAllSnapshotDropdowns();
-        if (FSHUB.currentSnapshot) loadGroups(FSHUB.currentSnapshot);
+        const snap = document.getElementById('backup-snapshot-select').value;
+        loadGroupsForTab('backup', snap);
         loadBackupHistory();
     });
     document.getElementById('backup-snapshot-select').addEventListener('change', (e) => {
-        if (e.target.value) loadGroups(e.target.value);
+        loadGroupsForTab('backup', e.target.value, { preserveSelection: false });
     });
 }
