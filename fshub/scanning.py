@@ -356,6 +356,10 @@ def _scan_bfs(roots, counters, result_callback=None, skip_prefixes=None,
                     entry_path = entry.path
                     if _should_skip_path(entry_path, normalized_skip_prefixes):
                         continue
+                    # Skip symlinks and Windows junctions uniformly so neither
+                    # directory loops nor symlink targets are miscounted.
+                    if _is_reparse_dir(entry):
+                        continue
                     try:
                         is_dir = entry.is_dir(follow_symlinks=False)
                     except OSError as e:
@@ -367,8 +371,6 @@ def _scan_bfs(roots, counters, result_callback=None, skip_prefixes=None,
                         continue
 
                     if is_dir:
-                        if _is_reparse_dir(entry):
-                            continue
                         try:
                             stat = _stat_entry(entry)
                             path_obj['d'].append(entry.name)

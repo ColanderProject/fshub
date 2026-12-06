@@ -10,6 +10,7 @@ import uuid
 from flask import Blueprint, jsonify, request
 
 from .. import index_db
+from ..utils import get_machine_id
 from . import json_body, validate_group_filters
 from .explorer import get_filtered_files
 
@@ -81,7 +82,7 @@ def _hash_one_with_stat(path, algorithm, stop_event=None):
     except OSError as e:
         return path, (None, str(e), None, None)
 
-    if st_before.st_size != st_after.st_size or int(st_before.st_mtime) != int(st_after.st_mtime):
+    if st_before.st_size != st_after.st_size or st_before.st_mtime_ns != st_after.st_mtime_ns:
         return path, (None, 'File modified while hashing', None, None)
 
     return path, (digest, None, st_after.st_size, int(st_after.st_mtime))
@@ -171,6 +172,13 @@ def _validate_request(data):
     meta = index_db.get_snapshot_meta(snapshot_filename)
     if meta is None:
         return f'Snapshot not loaded: {snapshot_filename}', 400
+
+    local_device_id = get_machine_id()
+    if meta['device_id'] and meta['device_id'] != local_device_id:
+        return (
+            f"Snapshot belongs to another device ({meta['device_name']}); "
+            f"run hashing on that device instead"
+        ), 400
 
     return None
 

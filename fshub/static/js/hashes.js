@@ -3,14 +3,14 @@
 
 const HashState = {
     pollTimer: null,
-    selectedDupPaths: new Set(),
+    selectedDups: new Map(), // key: `${device_id}\0${media_name}\0${full_path}` -> { device, path }
 };
 
 function updateDupSelectionCount() {
     const btn = document.getElementById('dup-export-script-btn');
     if (btn) {
-        btn.textContent = `Generate Cleanup Script (${HashState.selectedDupPaths.size})`;
-        btn.disabled = HashState.selectedDupPaths.size === 0;
+        btn.textContent = `Generate Cleanup Script (${HashState.selectedDups.size})`;
+        btn.disabled = HashState.selectedDups.size === 0;
     }
 }
 
@@ -255,15 +255,17 @@ async function loadPersistedDuplicates() {
             const cb = document.createElement('input');
             cb.type = 'checkbox';
             cb.className = 'form-check-input mt-0';
-            cb.checked = HashState.selectedDupPaths.has(f.full_path);
+            const sourceLabel = f.media_name ? `${f.device_name}/${f.media_name}` : (f.device_name || 'local');
+            const selKey = `${f.device_id || ''}\0${f.media_name || ''}\0${f.full_path}`;
+            cb.checked = HashState.selectedDups.has(selKey);
             cb.addEventListener('change', () => {
-                if (cb.checked) HashState.selectedDupPaths.add(f.full_path);
-                else HashState.selectedDupPaths.delete(f.full_path);
+                if (cb.checked) HashState.selectedDups.set(selKey, { device: sourceLabel, path: f.full_path });
+                else HashState.selectedDups.delete(selKey);
                 updateDupSelectionCount();
             });
             const devBadge = document.createElement('span');
             devBadge.className = 'badge text-bg-light border';
-            devBadge.textContent = f.media_name ? `${f.device_name}/${f.media_name}` : f.device_name;
+            devBadge.textContent = sourceLabel;
             const pathSpan = document.createElement('span');
             pathSpan.className = 'small text-break';
             pathSpan.textContent = f.full_path;
@@ -297,12 +299,18 @@ function initHashesTab() {
     });
     document.getElementById('dup-load-btn').addEventListener('click', loadPersistedDuplicates);
     document.getElementById('dup-clear-sel-btn').addEventListener('click', () => {
-        HashState.selectedDupPaths.clear();
+        HashState.selectedDups.clear();
         updateDupSelectionCount();
         document.querySelectorAll('#dup-results-content input[type="checkbox"]').forEach((cb) => { cb.checked = false; });
     });
     document.getElementById('dup-export-script-btn').addEventListener('click', () => {
-        openCleanupScriptModal(Array.from(HashState.selectedDupPaths));
+        const entries = Array.from(HashState.selectedDups.values());
+        const devices = new Set(entries.map((e) => e.device));
+        if (devices.size > 1) {
+            alert(`Selected duplicates span multiple devices (${Array.from(devices).join(', ')}). Please select files from one device at a time so the script runs safely on that machine.`);
+            return;
+        }
+        openCleanupScriptModal(entries.map((e) => e.path));
     });
 
     document.getElementById('hashes-tab').addEventListener('shown.bs.tab', () => {

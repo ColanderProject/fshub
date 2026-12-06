@@ -663,11 +663,19 @@ async function runRetirementAudit() {
     const goBackupBtn = document.createElement('button');
     goBackupBtn.className = 'btn btn-sm btn-primary';
     goBackupBtn.textContent = 'Backup Only Missing Files (Open Backup Tab)';
-    goBackupBtn.addEventListener('click', () => {
+    goBackupBtn.addEventListener('click', async () => {
         document.getElementById('backup-snapshot-select').value = snapshot;
         document.getElementById('backup-skip-replicas').checked = true;
         activateTab('backup-tab');
-        loadGroupsForTab('backup', snapshot, { preserveSelection: false });
+        await loadGroupsForTab('backup', snapshot, { preserveSelection: false });
+        const inSet = new Set(filterIn);
+        const outSet = new Set(filterOut);
+        Array.from(document.getElementById('backup-filter-in-select').options).forEach((o) => {
+            o.selected = inSet.has(o.value);
+        });
+        Array.from(document.getElementById('backup-filter-out-select').options).forEach((o) => {
+            o.selected = outSet.has(o.value);
+        });
     });
     actionBar.appendChild(goBackupBtn);
     out.appendChild(actionBar);
@@ -723,13 +731,15 @@ function _backupPayload(backupTypeParam, dryRun) {
         : document.getElementById('backup-folder-path').value.trim();
     const filterIn = Array.from(document.getElementById('backup-filter-in-select').selectedOptions).map((o) => o.value);
     const filterOut = Array.from(document.getElementById('backup-filter-out-select').selectedOptions).map((o) => o.value);
+    const parsedCompress = parseInt(document.getElementById('backup-zip-compress').value, 10);
+    const parsedMaxMb = parseInt(document.getElementById('max-zip-size').value, 10);
     return {
         snapshot_filename: snapshot,
         target_path: targetPath,
         filter_in: filterIn,
         filter_out: filterOut,
-        compress_level: parseInt(document.getElementById('backup-zip-compress').value, 10) || 6,
-        max_file_size: (parseInt(document.getElementById('max-zip-size').value, 10) || 100) * 1024 * 1024,
+        compress_level: Number.isNaN(parsedCompress) ? 6 : parsedCompress,
+        max_file_size: (Number.isNaN(parsedMaxMb) ? 100 : parsedMaxMb) * 1024 * 1024,
         backup_name: document.getElementById('backup-name').value.trim() || 'backup',
         backup_target_name: document.getElementById('backup-target-name').value.trim() || 'backup_target',
         skip_existing_replicas: document.getElementById('backup-skip-replicas').checked,

@@ -57,8 +57,8 @@ function updateLiveScanBanner(data) {
                 stopLiveExplorerRefresh();
                 return;
             }
-            const ok = await loadPath(FSHUB.currentSnapshot, FSHUB.currentPath, { recordHistory: false, silent: true });
-            if (!ok) {
+            const outcome = await loadPath(FSHUB.currentSnapshot, FSHUB.currentPath, { recordHistory: false, silent: true });
+            if (outcome === 'error') {
                 // Live scan finished — refresh snapshot list so user transitions cleanly
                 stopLiveExplorerRefresh();
                 await loadSnapshots();
@@ -456,11 +456,11 @@ async function loadPath(snapshot, path, { recordHistory = true, silent = false }
     const { ok, data } = await apiJson(`/api/v1/getPath?${params}`);
     // Discard stale responses superseded by a newer navigation or snapshot switch.
     if (seq !== ExplorerState.loadSeq || FSHUB.currentSnapshot !== snapshot) {
-        return false;
+        return 'superseded';
     }
     if (!ok) {
         if (!silent) console.error('Failed to load path:', data.error);
-        return false;
+        return 'error';
     }
 
     if (recordHistory && prevPath !== data.current_path) {
@@ -483,7 +483,7 @@ async function loadPath(snapshot, path, { recordHistory = true, silent = false }
 
     sortDirectories(ExplorerState.dirsSortColumn, true);
     sortFiles(ExplorerState.filesSortColumn, true);
-    return true;
+    return 'ok';
 }
 
 function updateBreadcrumb(path) {

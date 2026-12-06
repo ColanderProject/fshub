@@ -151,7 +151,6 @@ def start_scan():
             'finish_time': None,
             'run_log': run_log,
             'stop_event': stop_event,
-            'live_tree': live_tree,
             'live_snapshot': live_tree.virtual_name,
             'media_id': media_id,
             'media_name': media_name,

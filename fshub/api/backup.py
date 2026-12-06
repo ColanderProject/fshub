@@ -523,6 +523,7 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
             dest_full_path = os.path.join(target_path, *relative_path.split('/'))
             dest_dir = os.path.dirname(dest_full_path)
 
+            tmp_dest = None
             try:
                 ensure_within(target_path, dest_dir, what='destination')
                 os.makedirs(dest_dir, exist_ok=True)
@@ -531,17 +532,28 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
                     raise UnsafePathError(f'Destination is a symlink: {dest_full_path}')
                 if os.path.exists(dest_full_path) and os.path.samefile(source_path, dest_full_path):
                     raise UnsafePathError(f'Destination is the same file as source: {dest_full_path}')
-                with open(dest_full_path, 'wb') as dst:
+                # Stage into a sibling temp file and atomically replace so an
+                # interrupted copy never truncates a previous good backup.
+                with tempfile.NamedTemporaryFile(
+                        mode='wb', dir=dest_dir, prefix='.fshub_tmp_', delete=False) as dst:
+                    tmp_dest = dst.name
                     file_hash = _copy_and_hash(source_path, dst)
                 try:
-                    shutil.copystat(source_path, dest_full_path)
+                    shutil.copystat(source_path, tmp_dest)
                 except OSError:
                     pass
+                os.replace(tmp_dest, dest_full_path)
+                tmp_dest = None
                 try:
                     size = os.path.getsize(dest_full_path)
                 except OSError:
                     pass
             except (OSError, UnsafePathError) as e:
+                if tmp_dest:
+                    try:
+                        os.remove(tmp_dest)
+                    except OSError:
+                        pass
                 _record(task_id, log, source_path, dest_full_path, size, e)
                 continue
 

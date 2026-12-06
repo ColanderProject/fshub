@@ -306,7 +306,7 @@ async function runSnapshotDiff() {
             a.title = c.path;
             a.addEventListener('click', (e) => {
                 e.preventDefault();
-                openSnapshotInExplorer(target, c.path);
+                openSnapshotInExplorer(c.status === 'removed' ? base : target, c.path);
             });
             pcell.appendChild(a);
             row.appendChild(pcell);
@@ -321,6 +321,10 @@ async function runSnapshotDiff() {
 }
 
 function initCleanupTab() {
+    document.getElementById('cleanup-snapshot-select').addEventListener('change', () => {
+        CleanupState.selectedPaths.clear();
+        updateCleanupSelectionCount();
+    });
     document.getElementById('cleanup-run-btn').addEventListener('click', () => runLargestQuery(1));
     document.getElementById('cleanup-clear-sel-btn').addEventListener('click', () => {
         CleanupState.selectedPaths.clear();

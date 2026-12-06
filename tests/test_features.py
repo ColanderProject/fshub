@@ -298,13 +298,30 @@ def test_cross_device_retirement_and_dedup_backup(client, config, tmp_path):
 
     snap_a = 'snapshot_1700000010_1_deva.jsonl.gz'
     snap_b = 'snapshot_1700000020_1_devb.jsonl.gz'
-    make_snap(snap_a, 'device-aaa', 'OldLaptop', dev_a_dir)
+    from fshub.utils import get_machine_id
+    local_dev_id = get_machine_id()
+    make_snap(snap_a, local_dev_id, 'OldLaptop', dev_a_dir)
     make_snap(snap_b, 'device-bbb', 'HomeNAS', dev_b_dir)
 
-    # Hash both snapshots so hashes are persisted
-    for s in (snap_a, snap_b):
-        resp = client.post('/api/v1/hash/calculate', json={'snapshot_filename': s})
-        assert wait_for_hash_task(client, resp.get_json()['task_id'])['status'] == 'completed'
+    # Foreign-device snapshots must be rejected when hashing locally
+    foreign_resp = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap_b})
+    assert foreign_resp.status_code == 400
+    assert 'another device' in foreign_resp.get_json()['error']
+
+    # Hash local device via API; simulate synced hash log from remote HomeNAS
+    resp_a = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap_a})
+    assert resp_a.status_code == 202
+    res_a = wait_for_hash_task(client, resp_a.get_json()['task_id'])['result']
+    shared_digest = next(r['hash'] for r in res_a['results'] if r['file_path'].endswith('shared.txt'))
+    b_file = dev_b_dir / 'copy_of_shared.txt'
+    b_stat = os.stat(b_file)
+    index_db.append_hash_records('device-bbb', [{
+        'full_path': str(b_file),
+        'size': b_stat.st_size,
+        'mtime': int(b_stat.st_mtime),
+        'algorithm': 'sha256',
+        'full_hash': shared_digest,
+    }])
 
     # Audit retirement of OldLaptop
     audit = client.post('/api/v1/retire/analyze', json={
@@ -449,9 +466,11 @@ def test_dedup_backup_does_not_skip_file_modified_after_snapshot(client, config,
     os.utime(dev_a / 'shared.txt', (old_ts, old_ts))
     os.utime(dev_b / 'shared.txt', (old_ts, old_ts))
 
+    from fshub.utils import get_machine_id
+    local_dev_id = get_machine_id()
     snap_os = 'Windows' if os.name == 'nt' else 'Linux'
     for fname, dev_id, name, folder in (
-        ('snapshot_1700000101_1_a2.jsonl.gz', 'dev-a2', 'Laptop', dev_a),
+        ('snapshot_1700000101_1_a2.jsonl.gz', local_dev_id, 'Laptop', dev_a),
         ('snapshot_1700000102_1_b2.jsonl.gz', 'dev-b2', 'NAS', dev_b),
     ):
         st = os.stat(folder / 'shared.txt')
@@ -462,8 +481,17 @@ def test_dedup_backup_does_not_skip_file_modified_after_snapshot(client, config,
             'os_name': snap_os, 'device_id': dev_id, 'device_name': name, 'host_name': name,
         }])
         assert client.post('/api/v1/load_snapshot', json={'filename': fname}).status_code == 200
-        h = client.post('/api/v1/hash/calculate', json={'snapshot_filename': fname})
-        assert wait_for_hash_task(client, h.get_json()['task_id'])['status'] == 'completed'
+
+    h = client.post('/api/v1/hash/calculate', json={'snapshot_filename': 'snapshot_1700000101_1_a2.jsonl.gz'})
+    digest = wait_for_hash_task(client, h.get_json()['task_id'])['result']['results'][0]['hash']
+    b_stat = os.stat(dev_b / 'shared.txt')
+    index_db.append_hash_records('dev-b2', [{
+        'full_path': str(dev_b / 'shared.txt'),
+        'size': b_stat.st_size,
+        'mtime': int(b_stat.st_mtime),
+        'algorithm': 'sha256',
+        'full_hash': digest,
+    }])
 
     # Modify devA's file after the snapshot/hash so it now holds new unbacked content
     (dev_a / 'shared.txt').write_bytes(b'new-unique-v2-content')
@@ -558,4 +586,51 @@ def test_inode_dedup_distinguishes_volumes_and_preserves_live_records():
     # Original records were NOT mutated in place
     assert records[1]['S'] == 12345
     assert records[2]['S'] == 67890
+
+
+def test_folder_backup_preserves_existing_backup_when_copy_fails(client, tmp_path, monkeypatch):
+    """A mid-copy read error must not truncate a previously written folder backup."""
+    import fshub.api.backup as backup_module
+
+    tree = _make_tree(tmp_path / 'atomic_src', {'a.txt': b'good-v1-backup'})
+    snap = run_scan_to_snapshot(str(tree))['result_file']
+    target = tmp_path / 'atomic_out'
+
+    b1 = client.post('/api/v1/backup/folder', json={
+        'snapshot_filename': snap, 'target_path': str(target),
+    })
+    assert wait_for_task(client, b1.get_json()['task_id'])['status'] == 'completed'
+    copied = list(target.rglob('a.txt'))
+    assert len(copied) == 1 and copied[0].read_bytes() == b'good-v1-backup'
+
+    # Simulate a mid-read I/O error on the second backup into the same destination
+    def failing_copy_and_hash(_src, dst):
+        dst.write(b'partial')
+        raise OSError('simulated read failure')
+
+    monkeypatch.setattr(backup_module, '_copy_and_hash', failing_copy_and_hash)
+
+    b2 = client.post('/api/v1/backup/folder', json={
+        'snapshot_filename': snap, 'target_path': str(target),
+    })
+    st2 = wait_for_task(client, b2.get_json()['task_id'])
+    assert st2['status'] == 'completed_with_errors'
+    # Previous good backup is untouched and no stray temp files remain
+    assert copied[0].read_bytes() == b'good-v1-backup'
+    assert not list(target.rglob('.fshub_tmp_*'))
+
+
+def test_completed_scan_releases_live_tree_reference(client, sample_tree):
+    """running_scans must not retain the LiveScanTree after the scan finishes."""
+    resp = client.post('/api/v1/scan', json={'path': str(sample_tree)})
+    scan_id = resp.get_json()['scan_id']
+    for _ in range(100):
+        st = client.get(f'/api/v1/scan/{scan_id}').get_json()
+        if st['status'] != 'running':
+            break
+        time.sleep(0.02)
+    assert st['status'] == 'completed'
+    with scans_module.scan_lock:
+        assert 'live_tree' not in scans_module.running_scans[scan_id]
+
 
