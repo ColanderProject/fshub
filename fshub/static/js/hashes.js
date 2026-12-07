@@ -255,11 +255,12 @@ async function loadPersistedDuplicates() {
             const cb = document.createElement('input');
             cb.type = 'checkbox';
             cb.className = 'form-check-input mt-0';
+            const sourceId = `${f.device_id || ''}\0${f.media_name || ''}`;
             const sourceLabel = f.media_name ? `${f.device_name}/${f.media_name}` : (f.device_name || 'local');
-            const selKey = `${f.device_id || ''}\0${f.media_name || ''}\0${f.full_path}`;
+            const selKey = `${sourceId}\0${f.full_path}`;
             cb.checked = HashState.selectedDups.has(selKey);
             cb.addEventListener('change', () => {
-                if (cb.checked) HashState.selectedDups.set(selKey, { device: sourceLabel, path: f.full_path });
+                if (cb.checked) HashState.selectedDups.set(selKey, { sourceId, device: sourceLabel, path: f.full_path });
                 else HashState.selectedDups.delete(selKey);
                 updateDupSelectionCount();
             });
@@ -305,9 +306,10 @@ function initHashesTab() {
     });
     document.getElementById('dup-export-script-btn').addEventListener('click', () => {
         const entries = Array.from(HashState.selectedDups.values());
-        const devices = new Set(entries.map((e) => e.device));
-        if (devices.size > 1) {
-            alert(`Selected duplicates span multiple devices (${Array.from(devices).join(', ')}). Please select files from one device at a time so the script runs safely on that machine.`);
+        const sourceIds = new Set(entries.map((e) => e.sourceId));
+        if (sourceIds.size > 1) {
+            const labels = Array.from(new Set(entries.map((e) => e.device)));
+            alert(`Selected duplicates span multiple devices/media (${labels.join(', ')}). Please select files from one source at a time so the script runs safely on that machine.`);
             return;
         }
         openCleanupScriptModal(entries.map((e) => e.path));

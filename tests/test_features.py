@@ -303,10 +303,15 @@ def test_cross_device_retirement_and_dedup_backup(client, config, tmp_path):
     make_snap(snap_a, local_dev_id, 'OldLaptop', dev_a_dir)
     make_snap(snap_b, 'device-bbb', 'HomeNAS', dev_b_dir)
 
-    # Foreign-device snapshots must be rejected when hashing locally
+    # Foreign-device snapshots must be rejected when hashing or backing up locally
     foreign_resp = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap_b})
     assert foreign_resp.status_code == 400
     assert 'another device' in foreign_resp.get_json()['error']
+    foreign_bak = client.post('/api/v1/backup/folder', json={
+        'snapshot_filename': snap_b, 'target_path': str(tmp_path / 'foreign_out'),
+    })
+    assert foreign_bak.status_code == 400
+    assert 'another device' in foreign_bak.get_json()['error']
 
     # Hash local device via API; simulate synced hash log from remote HomeNAS
     resp_a = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap_a})

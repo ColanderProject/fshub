@@ -324,6 +324,8 @@ function initCleanupTab() {
     document.getElementById('cleanup-snapshot-select').addEventListener('change', () => {
         CleanupState.selectedPaths.clear();
         updateCleanupSelectionCount();
+        document.getElementById('cleanup-results-content').innerHTML = '';
+        document.getElementById('cleanup-pagination').innerHTML = '';
     });
     document.getElementById('cleanup-run-btn').addEventListener('click', () => runLargestQuery(1));
     document.getElementById('cleanup-clear-sel-btn').addEventListener('click', () => {

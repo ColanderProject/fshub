@@ -19,6 +19,7 @@ from ..utils import (
     UnsafePathError,
     encode_name_component,
     ensure_within,
+    get_machine_id,
     snapshot_relative_path,
 )
 from . import json_body, validate_group_filters
@@ -231,6 +232,15 @@ def _prepare_backup(data, backup_type):
     meta = index_db.get_snapshot_meta(snapshot_filename)
     if meta is None:
         return None, ({'error': f'Snapshot not loaded: {snapshot_filename}'}, 400)
+
+    local_device_id = get_machine_id()
+    if meta['device_id'] and meta['device_id'] != local_device_id:
+        return None, ({
+            'error': (
+                f"Snapshot belongs to another device ({meta['device_name']}); "
+                f"run backup on that device instead"
+            ),
+        }, 400)
 
     if not os.path.isabs(target_path):
         return None, ({'error': 'target_path must be an absolute path'}, 400)
