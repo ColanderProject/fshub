@@ -1,5 +1,6 @@
-"""Backup API endpoints"""
+"""Backup API endpoints with hash-based deduplication & backup history."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -12,19 +13,20 @@ import zipfile
 
 from flask import Blueprint, jsonify
 
+from .. import index_db
 from ..config import get_config
 from ..utils import (
     UnsafePathError,
     encode_name_component,
     ensure_within,
+    get_machine_id,
     snapshot_relative_path,
 )
 from . import json_body, validate_group_filters
-from .explorer import get_filtered_files, get_snapshot_os, loaded_snapshots
+from .explorer import get_filtered_files, get_snapshot_os
 
 backup_bp = Blueprint('backup_bp', __name__)
 
-# Backup task states, guarded by backup_lock.
 backup_tasks = {}
 backup_lock = threading.Lock()
 
@@ -41,7 +43,6 @@ class BackupLog:
 
     def __init__(self, path, meta):
         self.path = path
-        # 'x': a run must never truncate another run's log.
         self._file = open(path, 'x', encoding='utf-8')
         self.write(meta)
 
@@ -49,15 +50,19 @@ class BackupLog:
         self._file.write(json.dumps(entry) + '\n')
         self._file.flush()
 
-    def record(self, src, dest, size, action, result):
-        self.write({
+    def record(self, src, dest, size, action, result, file_hash=None, algorithm='sha256'):
+        entry = {
             'timestamp': int(time.time()),
             'src_path': src,
             'dest_path': dest,
             'filesize': size,
             'action': action,
             'result': result,
-        })
+        }
+        if file_hash:
+            entry['file_hash'] = file_hash
+            entry['algorithm'] = algorithm
+        self.write(entry)
 
     def close(self):
         self._file.close()
@@ -95,7 +100,7 @@ def _task_status(task_id):
         return task['status'] if task else None
 
 
-def _create_task(total_files):
+def _create_task(total_files, skipped_duplicates=0):
     task_id = str(uuid.uuid4())
     with backup_lock:
         _prune_finished_tasks()
@@ -105,6 +110,7 @@ def _create_task(total_files):
             'total_files': total_files,
             'completed_files': 0,
             'failed_files': 0,
+            'skipped_duplicates': skipped_duplicates,
             'current_file': None,
             'start_time': time.time(),
             'error': None,
@@ -114,11 +120,6 @@ def _create_task(total_files):
 
 
 def _begin_task(task_id):
-    """Move a task to 'running', unless it was stopped before we got here.
-
-    Compare-and-set: overwriting 'stopped' with 'running' would silently
-    discard a stop request that arrived while the thread was starting.
-    """
     with backup_lock:
         task = backup_tasks.get(task_id)
         if task is None or task['status'] != 'started':
@@ -127,10 +128,13 @@ def _begin_task(task_id):
         return True
 
 
-def _record(task_id, log, src, dest, size, error=None):
-    """Log one file and update the task counters (error=None means success)."""
-    log.record(src, dest, size, 'failed' if error else 'backup',
-               str(error) if error else 'success')
+def _record(task_id, log, src, dest, size, error=None, file_hash=None):
+    log.record(
+        src, dest, size,
+        'failed' if error else 'backup',
+        str(error) if error else 'success',
+        file_hash=file_hash,
+    )
 
     with backup_lock:
         task = backup_tasks.get(task_id)
@@ -148,13 +152,10 @@ def _record(task_id, log, src, dest, size, error=None):
 
 
 def _finish_task(task_id):
-    """Close a task. A run that lost files must never report plain success."""
     with backup_lock:
         task = backup_tasks.get(task_id)
         if task is None:
             return
-        # stop_backup_task() can win the lock after the last per-file check.
-        # Never overwrite its accepted stop request with a completed state.
         if task['status'] == 'stopped':
             task['status'] = 'cancelled'
             task['current_file'] = None
@@ -169,19 +170,10 @@ def _finish_task(task_id):
 
 
 def _open_log(backup_target_name, backup_name, file_count, meta):
-    """Create the backup log inside the configured data directory.
-
-    Returns (log, run_id). The run id also names the archives of a zip run,
-    so it has to be unique: a wall-clock second is not, since two runs with
-    the same names and file count can start within one second and would then
-    share both the log path and the archive names.
-    """
     log_dir = get_config().backup_log_dir
     os.makedirs(log_dir, exist_ok=True)
 
     timestamp = int(time.time())
-    # Encoded, not rejected: "My Backup" is a perfectly normal label and the
-    # original text is kept verbatim in the log metadata.
     target = encode_name_component(backup_target_name, what='backup_target_name')
     name = encode_name_component(backup_name, what='backup_name')
     run_id = f'{name}_{timestamp}_{uuid.uuid4().hex[:8]}'
@@ -191,11 +183,36 @@ def _open_log(backup_target_name, backup_name, file_count, meta):
     return BackupLog(log_path, meta), run_id
 
 
-def _prepare_backup(data, backup_type):
-    """Shared validation for both backup endpoints.
+def _copy_and_hash(source_path, dest_fileobj):
+    """Stream source_path into dest_fileobj while computing its SHA-256 digest."""
+    hasher = hashlib.sha256()
+    with open(source_path, 'rb') as src:
+        while True:
+            chunk = src.read(COPY_BUFFER)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            dest_fileobj.write(chunk)
+    return hasher.hexdigest()
 
-    Returns (context_dict, None) or (None, (payload, status)).
-    """
+
+def _file_still_matches_snapshot(file_info):
+    """True when the file on disk still matches the audited snapshot's size & mtime."""
+    source_path = file_info.get('full_path')
+    if not source_path:
+        return False
+    expected_size = file_info.get('size')
+    expected_mtime = file_info.get('modified')
+    if expected_size is None or expected_mtime is None:
+        return False
+    try:
+        st = os.stat(source_path)
+    except OSError:
+        return False
+    return st.st_size == expected_size and int(st.st_mtime) == int(expected_mtime)
+
+
+def _prepare_backup(data, backup_type):
     snapshot_filename = data.get('snapshot_filename', '')
     target_path = data.get('target_path', '')
 
@@ -208,14 +225,26 @@ def _prepare_backup(data, backup_type):
     if not isinstance(dry_run, bool):
         return None, ({'error': 'dry_run must be a boolean'}, 400)
 
-    if snapshot_filename not in loaded_snapshots:
+    skip_existing_replicas = data.get('skip_existing_replicas', False)
+    if not isinstance(skip_existing_replicas, bool):
+        return None, ({'error': 'skip_existing_replicas must be a boolean'}, 400)
+
+    meta = index_db.get_snapshot_meta(snapshot_filename)
+    if meta is None:
         return None, ({'error': f'Snapshot not loaded: {snapshot_filename}'}, 400)
+
+    local_device_id = get_machine_id()
+    if meta['device_id'] and meta['device_id'] != local_device_id:
+        return None, ({
+            'error': (
+                f"Snapshot belongs to another device ({meta['device_name']}); "
+                f"run backup on that device instead"
+            ),
+        }, 400)
 
     if not os.path.isabs(target_path):
         return None, ({'error': 'target_path must be an absolute path'}, 400)
 
-    # Both backup types write *into* the target, so an existing file there is
-    # a user error worth reporting before a task is started.
     if os.path.exists(target_path) and not os.path.isdir(target_path):
         return None, ({'error': 'target_path must be a directory'}, 400)
 
@@ -226,30 +255,60 @@ def _prepare_backup(data, backup_type):
         return None, ({'error': filter_error}, 400)
 
     snapshot_os = get_snapshot_os(snapshot_filename)
-    files_to_backup = get_filtered_files(snapshot_filename, filter_in, filter_out)
+    skipped_files = []
+
+    if skip_existing_replicas:
+        report = index_db.analyze_retirement(
+            snapshot_filename,
+            filter_in=filter_in,
+            filter_out=filter_out,
+            local_only=bool(data.get('local_only', True)),
+        )
+        files_to_backup = list(report['unique']) + list(report['unhashed'])
+        # Only skip a redundant file if the live file on disk still matches the
+        # audited snapshot's (size, mtime); modified files are backed up safely.
+        for candidate in report['redundant']:
+            if _file_still_matches_snapshot(candidate):
+                skipped_files.append(candidate)
+            else:
+                files_to_backup.append(candidate)
+    else:
+        files_to_backup = get_filtered_files(snapshot_filename, filter_in, filter_out)
+
     if not files_to_backup:
-        return None, ({'error': 'No files to backup with the given filters'}, 400)
+        msg = ('All selected files already exist on other devices/backups'
+               if skipped_files else 'No files to backup with the given filters')
+        return None, ({'error': msg, 'skipped_duplicates': len(skipped_files)}, 400)
 
     return {
         'snapshot_filename': snapshot_filename,
         'snapshot_os': snapshot_os,
+        'source_device_id': meta['device_id'],
         'target_path': os.path.realpath(target_path),
         'files': files_to_backup,
+        'skipped_files': skipped_files,
         'meta': {
             'backup_target_name': data.get('backup_target_name', 'backup_target'),
             'backup_name': data.get('backup_name', 'backup'),
             'filter_in': filter_in,
             'filter_out': filter_out,
             'snapshot': snapshot_filename,
+            'source_device_id': meta['device_id'],
             'backup_type': backup_type,
             'target_path': target_path,
+            'skip_existing_replicas': skip_existing_replicas,
         },
     }, None
 
 
+@backup_bp.route('/api/v1/backup/history', methods=['GET'])
+def get_backup_history():
+    """Return past backup runs from ``backups/*.jl``."""
+    return jsonify({'backups': index_db.list_backup_runs()})
+
+
 @backup_bp.route('/api/v1/backup/zip', methods=['POST'])
 def create_zip_backup():
-    """Create a zip backup with filtered files"""
     data = json_body()
     ctx, error = _prepare_backup(data, 'zip')
     if error:
@@ -260,8 +319,9 @@ def create_zip_backup():
         return jsonify({
             'success': True,
             'files_found': len(ctx['files']),
+            'skipped_duplicates': len(ctx['skipped_files']),
             'files_to_backup': ctx['files'],
-            'dry_run': True
+            'dry_run': True,
         })
 
     try:
@@ -283,7 +343,11 @@ def create_zip_backup():
     except (UnsafePathError, OSError) as e:
         return jsonify({'error': str(e)}), 400
 
-    task_id = _create_task(len(ctx['files']))
+    for sf in ctx['skipped_files']:
+        log.record(sf['full_path'], '', sf.get('size', 0), 'skipped_duplicate',
+                   'exists_elsewhere', file_hash=sf.get('hash'))
+
+    task_id = _create_task(len(ctx['files']), skipped_duplicates=len(ctx['skipped_files']))
     threading.Thread(
         target=perform_zip_backup,
         args=(task_id, ctx['files'], ctx['target_path'], compress_level,
@@ -295,13 +359,13 @@ def create_zip_backup():
         'success': True,
         'task_id': task_id,
         'message': 'Backup started',
-        'files_to_backup': len(ctx['files'])
+        'files_to_backup': len(ctx['files']),
+        'skipped_duplicates': len(ctx['skipped_files']),
     })
 
 
 @backup_bp.route('/api/v1/backup/folder', methods=['POST'])
 def create_folder_backup():
-    """Create a folder backup with filtered files"""
     data = json_body()
     ctx, error = _prepare_backup(data, 'folder')
     if error:
@@ -312,8 +376,9 @@ def create_folder_backup():
         return jsonify({
             'success': True,
             'files_found': len(ctx['files']),
+            'skipped_duplicates': len(ctx['skipped_files']),
             'files_to_backup': ctx['files'],
-            'dry_run': True
+            'dry_run': True,
         })
 
     try:
@@ -324,7 +389,11 @@ def create_folder_backup():
     except (UnsafePathError, OSError) as e:
         return jsonify({'error': str(e)}), 400
 
-    task_id = _create_task(len(ctx['files']))
+    for sf in ctx['skipped_files']:
+        log.record(sf['full_path'], '', sf.get('size', 0), 'skipped_duplicate',
+                   'exists_elsewhere', file_hash=sf.get('hash'))
+
+    task_id = _create_task(len(ctx['files']), skipped_duplicates=len(ctx['skipped_files']))
     threading.Thread(
         target=perform_folder_backup,
         args=(task_id, ctx['files'], ctx['target_path'], log, ctx['snapshot_os']),
@@ -335,13 +404,13 @@ def create_folder_backup():
         'success': True,
         'task_id': task_id,
         'message': 'Backup started',
-        'files_to_backup': len(ctx['files'])
+        'files_to_backup': len(ctx['files']),
+        'skipped_duplicates': len(ctx['skipped_files']),
     })
 
 
 @backup_bp.route('/api/v1/backup/status/<task_id>', methods=['GET'])
 def get_backup_status(task_id):
-    """Get the status of a backup task"""
     with backup_lock:
         task = backup_tasks.get(task_id)
         if task is None:
@@ -351,7 +420,6 @@ def get_backup_status(task_id):
 
 @backup_bp.route('/api/v1/backup/stop/<task_id>', methods=['POST'])
 def stop_backup_task(task_id):
-    """Request that a backup task stops"""
     with backup_lock:
         task = backup_tasks.get(task_id)
         if task is None:
@@ -365,7 +433,6 @@ def stop_backup_task(task_id):
 
 def perform_zip_backup(task_id, files_to_backup, target_path, compress_level,
                        max_file_size, log, snapshot_os, run_id):
-    """Perform the actual zip backup in a separate thread"""
     try:
         if not _begin_task(task_id):
             _update_task(task_id, status='cancelled')
@@ -376,26 +443,23 @@ def perform_zip_backup(task_id, files_to_backup, target_path, compress_level,
         total = len(files_to_backup)
         files_processed = 0
         zip_index = 0
+        cancelled = False
 
-        while files_processed < total:
-            # Archives carry the run id, so backing up twice into the same
-            # directory adds a new set instead of destroying the previous one.
+        while files_processed < total and not cancelled:
             zip_filename = os.path.join(target_path, f'{run_id}_{zip_index:03d}.zip')
+            pending_volume = []
 
-            # 'x' rather than 'w': never silently clobber an existing archive.
             with zipfile.ZipFile(zip_filename, 'x', compression=zipfile.ZIP_DEFLATED,
                                  compresslevel=compress_level) as zipf:
                 chunk_size = 0
 
                 while files_processed < total:
                     if _task_status(task_id) == 'stopped':
-                        _update_task(task_id, status='cancelled')
-                        return
+                        cancelled = True
+                        break
 
                     source_path = files_to_backup[files_processed]['full_path']
 
-                    # The size on disk, not the snapshot's stale copy: the
-                    # split limit has to match what is actually archived.
                     try:
                         file_size = os.path.getsize(source_path)
                     except OSError as e:
@@ -403,24 +467,15 @@ def perform_zip_backup(task_id, files_to_backup, target_path, compress_level,
                         files_processed += 1
                         continue
 
-                    # Start a new archive rather than blowing past the limit.
                     if chunk_size > 0 and chunk_size + file_size > max_file_size:
                         break
 
-                    # Drive letters / leading separators are stripped so the
-                    # entry can never point outside the archive root.
                     arcname = snapshot_relative_path(source_path, snapshot_os)
 
-                    # Read the complete source before opening a ZIP member. If
-                    # the source fails halfway through, zipfile would otherwise
-                    # finalize and expose that truncated member under its real
-                    # name. Small files stay in memory; large ones spill to a
-                    # temporary file.
                     try:
                         with tempfile.SpooledTemporaryFile(
                                 max_size=STAGE_MEMORY_LIMIT, mode='w+b') as staged:
-                            with open(source_path, 'rb') as src:
-                                shutil.copyfileobj(src, staged, COPY_BUFFER)
+                            file_hash = _copy_and_hash(source_path, staged)
                             staged.seek(0)
                             with zipf.open(arcname, 'w') as dst:
                                 shutil.copyfileobj(staged, dst, COPY_BUFFER)
@@ -429,23 +484,36 @@ def perform_zip_backup(task_id, files_to_backup, target_path, compress_level,
                         files_processed += 1
                         continue
 
-                    _record(task_id, log, source_path, zip_filename, file_size)
+                    pending_volume.append((source_path, file_size, file_hash))
                     chunk_size += file_size
                     files_processed += 1
 
+            # Publish successful replica records only after the ZIP archive has
+            # cleanly finalized its central directory on disk.
+            for source_path, file_size, file_hash in pending_volume:
+                _record(task_id, log, source_path, zip_filename, file_size,
+                        file_hash=file_hash)
+
             zip_index += 1
+
+        if cancelled:
+            _update_task(task_id, status='cancelled', current_file=None)
+            return
 
         _finish_task(task_id)
 
-    except Exception as e:  # noqa: BLE001 - reported through the task state
+    except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         _update_task(task_id, status='error', error=str(e))
     finally:
         log.close()
+        try:
+            index_db.sync_backups_from_disk()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_os):
-    """Perform the actual folder backup in a separate thread"""
     try:
         if not _begin_task(task_id):
             _update_task(task_id, status='cancelled')
@@ -465,28 +533,50 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
             dest_full_path = os.path.join(target_path, *relative_path.split('/'))
             dest_dir = os.path.dirname(dest_full_path)
 
+            tmp_dest = None
             try:
-                # Check the parent *before* creating it: a symlinked component
-                # already in the target would otherwise let makedirs() build a
-                # directory tree outside of it. The complete path is checked
-                # again afterwards so a pre-existing symlink there cannot make
-                # copy2 write straight through it either.
                 ensure_within(target_path, dest_dir, what='destination')
                 os.makedirs(dest_dir, exist_ok=True)
                 ensure_within(target_path, dest_full_path, what='destination')
                 if os.path.islink(dest_full_path):
                     raise UnsafePathError(f'Destination is a symlink: {dest_full_path}')
-                shutil.copy2(source_path, dest_full_path)
+                if os.path.exists(dest_full_path) and os.path.samefile(source_path, dest_full_path):
+                    raise UnsafePathError(f'Destination is the same file as source: {dest_full_path}')
+                # Stage into a sibling temp file and atomically replace so an
+                # interrupted copy never truncates a previous good backup.
+                with tempfile.NamedTemporaryFile(
+                        mode='wb', dir=dest_dir, prefix='.fshub_tmp_', delete=False) as dst:
+                    tmp_dest = dst.name
+                    file_hash = _copy_and_hash(source_path, dst)
+                try:
+                    shutil.copystat(source_path, tmp_dest)
+                except OSError:
+                    pass
+                os.replace(tmp_dest, dest_full_path)
+                tmp_dest = None
+                try:
+                    size = os.path.getsize(dest_full_path)
+                except OSError:
+                    pass
             except (OSError, UnsafePathError) as e:
+                if tmp_dest:
+                    try:
+                        os.remove(tmp_dest)
+                    except OSError:
+                        pass
                 _record(task_id, log, source_path, dest_full_path, size, e)
                 continue
 
-            _record(task_id, log, source_path, dest_full_path, size)
+            _record(task_id, log, source_path, dest_full_path, size, file_hash=file_hash)
 
         _finish_task(task_id)
 
-    except Exception as e:  # noqa: BLE001 - reported through the task state
+    except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         _update_task(task_id, status='error', error=str(e))
     finally:
         log.close()
+        try:
+            index_db.sync_backups_from_disk()
+        except Exception:  # noqa: BLE001
+            pass

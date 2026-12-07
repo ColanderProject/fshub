@@ -1,4 +1,4 @@
-"""Scanning API endpoints"""
+"""Scanning API endpoints — live BFS scanning with stop support."""
 
 import os
 import platform
@@ -18,9 +18,14 @@ from ..scan_logs import (
     read_scan_status,
     scan_duration,
 )
-from ..scanning import is_related_path, run_scan_to_snapshot
+from ..scanning import LiveScanTree, is_related_path, run_scan_to_snapshot
+from ..utils import get_system_info
 from . import json_body
-from .explorer import list_snapshot_files
+from .explorer import (
+    list_snapshot_files,
+    register_live_scan,
+    unregister_live_scan,
+)
 
 scan_bp = Blueprint('scan_bp', __name__)
 
@@ -28,8 +33,8 @@ scan_bp = Blueprint('scan_bp', __name__)
 running_scans = {}
 scan_lock = threading.Lock()
 
-# How many finished scans to keep around for status polling.
 MAX_FINISHED_SCANS = 50
+TERMINAL_STATUSES = ('completed', 'completed_with_errors', 'error', 'cancelled')
 
 
 def _prune_finished_scans():
@@ -37,7 +42,7 @@ def _prune_finished_scans():
     finished = [
         (info['start_time'], scan_id)
         for scan_id, info in running_scans.items()
-        if info['status'] in ('completed', 'completed_with_errors', 'error')
+        if info['status'] in TERMINAL_STATUSES
     ]
     if len(finished) <= MAX_FINISHED_SCANS:
         return
@@ -48,11 +53,13 @@ def _prune_finished_scans():
 
 @scan_bp.route('/api/v1/scan', methods=['POST'])
 def start_scan():
-    """Start a scan of a directory"""
+    """Start a breadth-first scan of a directory and expose it live for browsing."""
     data = json_body()
     scan_path = data.get('path', '')
     skip_paths = data.get('skip_paths', [])
     use_index = data.get('use_index', False)
+    media_id = data.get('media_id', '')
+    media_name = data.get('media_name', '')
 
     if not isinstance(use_index, bool):
         return jsonify({'error': 'use_index must be a boolean'}), 400
@@ -64,7 +71,9 @@ def start_scan():
     if not isinstance(scan_path, str):
         return jsonify({'error': 'Invalid path'}), 400
 
-    # On Windows "/" means "This PC", i.e. scan every drive.
+    if not isinstance(media_id, str) or not isinstance(media_name, str):
+        return jsonify({'error': 'media_id and media_name must be strings'}), 400
+
     is_windows_root = platform.system() == 'Windows' and scan_path == '/'
     if not is_windows_root and (not scan_path or not os.path.isdir(scan_path)):
         return jsonify({'error': 'Invalid path'}), 400
@@ -83,6 +92,16 @@ def start_scan():
 
         scan_id = str(uuid.uuid4())
         counters = {}
+        stop_event = threading.Event()
+        sys_info = get_system_info()
+        live_tree = LiveScanTree(
+            scan_id=scan_id,
+            scan_path=scan_path,
+            os_name=sys_info.get('os_name') or platform.system(),
+            device_info=sys_info,
+            media_id=media_id,
+            media_name=media_name,
+        )
         run_log = ScanRunLog(scan_id)
         run_log.started(scan_path, use_index=use_index, skip_paths=skip_paths)
 
@@ -94,6 +113,10 @@ def start_scan():
                     counters=counters,
                     skip_prefixes=skip_paths,
                     run_log=run_log,
+                    stop_event=stop_event,
+                    live_tree=live_tree,
+                    media_id=media_id,
+                    media_name=media_name,
                 )
             except Exception as e:  # noqa: BLE001 - surfaced to the caller below
                 traceback.print_exc()
@@ -103,19 +126,23 @@ def start_scan():
                         running_scans[scan_id]['error'] = str(e)
                         running_scans[scan_id]['finish_time'] = int(
                             datetime.now().timestamp())
+                unregister_live_scan(scan_id)
                 return
 
             with scan_lock:
                 if scan_id in running_scans:
-                    running_scans[scan_id]['status'] = (
-                        'completed_with_errors' if counters.get('error_count', 0)
-                        else 'completed')
-                    running_scans[scan_id]['result_file'] = result['result_file']
+                    if result.get('cancelled'):
+                        running_scans[scan_id]['status'] = 'cancelled'
+                    else:
+                        running_scans[scan_id]['status'] = (
+                            'completed_with_errors' if counters.get('error_count', 0)
+                            else 'completed')
+                    running_scans[scan_id]['result_file'] = result.get('result_file')
                     running_scans[scan_id]['counters'] = counters
                     running_scans[scan_id]['finish_time'] = result['finish_time']
+            unregister_live_scan(scan_id)
 
-        thread = threading.Thread(target=run_scan, daemon=True)
-        running_scans[scan_id] = {
+        entry = {
             'path': scan_path,
             'status': 'running',
             'start_time': run_log.start_time,
@@ -123,10 +150,38 @@ def start_scan():
             'error': None,
             'finish_time': None,
             'run_log': run_log,
+            'stop_event': stop_event,
+            'live_snapshot': live_tree.virtual_name,
+            'media_id': media_id,
+            'media_name': media_name,
         }
+        running_scans[scan_id] = entry
+        register_live_scan(scan_id, live_tree, counters)
+
+        thread = threading.Thread(target=run_scan, daemon=True)
         thread.start()
 
-    return jsonify({'scan_id': scan_id, 'status': 'started'})
+    return jsonify({
+        'scan_id': scan_id,
+        'status': 'started',
+        'live_snapshot': live_tree.virtual_name,
+    })
+
+
+@scan_bp.route('/api/v1/scan/<scan_id>/stop', methods=['POST'])
+def stop_scan(scan_id):
+    """Gracefully stop a running scan."""
+    with scan_lock:
+        scan_info = running_scans.get(scan_id)
+        if scan_info is None:
+            return jsonify({'error': 'Scan ID not found'}), 404
+        if scan_info['status'] != 'running':
+            return jsonify({
+                'success': False,
+                'message': f"Scan already {scan_info['status']}",
+            })
+        scan_info['stop_event'].set()
+    return jsonify({'success': True, 'message': 'Stop requested'})
 
 
 def _task_payload(scan_id, scan_info):
@@ -136,6 +191,7 @@ def _task_payload(scan_id, scan_info):
         'current_path': source.get('current_path', scan_info['path']),
         'scanned_count': source.get('scanned_count', 0),
         'scanned_size': source.get('scanned_size', 0),
+        'scanned_dirs': source.get('scanned_dirs', 0),
         'error_count': source.get('error_count', len(errors)),
         'errors': errors,
     }
@@ -152,6 +208,7 @@ def _task_payload(scan_id, scan_info):
         'counters': counters,
         'error': scan_info.get('error'),
         'result_file': scan_info.get('result_file'),
+        'live_snapshot': scan_info.get('live_snapshot') if status == 'running' else None,
         'log_available': scan_info['run_log'].available,
     }
 

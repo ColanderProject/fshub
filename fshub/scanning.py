@@ -1,26 +1,34 @@
-"""Shared scan logic for API and CLI usage."""
+"""Shared scan logic for API and CLI usage.
 
+Uses breadth-first traversal (BFS) built on ``os.scandir`` so top-level
+directories appear immediately and can be browsed live while the scan is still
+in progress.
+"""
+
+from collections import deque
 from datetime import datetime
 import gzip
 import json
 import os
 import platform
+import stat as stat_mod
 import string
+import threading
 import time
 import uuid
 
 from .config import get_config
 from .scan_logs import MAX_REPORTED_ERRORS, ScanRunLog, scan_duration
-from .utils import get_system_info
+from .utils import get_system_info, join_snapshot_path
 
 
 # These values are returned in os.stat_result.st_file_attributes on Windows.
-# Keep them here because Python does not expose the newer constants on every
-# supported version.
 _FILE_ATTRIBUTE_OFFLINE = 0x00001000
 _FILE_ATTRIBUTE_PINNED = 0x00080000
 _FILE_ATTRIBUTE_UNPINNED = 0x00100000
 _FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_IO_REPARSE_TAG_MOUNT_POINT = getattr(stat_mod, 'IO_REPARSE_TAG_MOUNT_POINT', 0xA0000003)
 
 
 def get_cloud_state(stat_result):
@@ -36,6 +44,35 @@ def get_cloud_state(stat_result):
     return None
 
 
+def _stat_entry(entry):
+    """Stat a scandir entry without following symlinks."""
+    return entry.stat(follow_symlinks=False)
+
+
+def _is_reparse_dir(entry):
+    """True for symlinks / Windows directory junctions (not OneDrive cloud roots)."""
+    try:
+        if entry.is_symlink():
+            return True
+    except OSError:
+        return True
+    if platform.system() == 'Windows':
+        is_junction = getattr(os.path, 'isjunction', None)
+        if is_junction is not None:
+            try:
+                return is_junction(entry.path)
+            except OSError:
+                return True
+        # Python 3.8-3.11 fallback: inspect the reparse tag directly so
+        # mount-point junctions are skipped while OneDrive cloud roots stay intact.
+        try:
+            st = os.lstat(entry.path)
+            return getattr(st, 'st_reparse_tag', 0) == _IO_REPARSE_TAG_MOUNT_POINT
+        except OSError:
+            return True
+    return False
+
+
 def _normalize_prefix(path):
     """Normalize a path for prefix comparisons (no symlink resolution)."""
     return os.path.normcase(os.path.abspath(path))
@@ -47,13 +84,7 @@ def _canonical_path(path):
 
 
 def is_related_path(path_a, path_b):
-    """True when one path is the other, or contains it.
-
-    Compares whole path components so ``/home/a`` and ``/home/ab`` are not
-    considered related, and resolves symlinks so two aliases of one tree are
-    not scanned concurrently. On Windows ``/`` means "every drive", so it is
-    related to any path.
-    """
+    """True when one path is the other, or contains it."""
     if platform.system() == 'Windows' and '/' in (path_a, path_b):
         return True
 
@@ -68,6 +99,7 @@ def _init_counters(counters, current_path):
     """Initialise shared counters once per scan run."""
     counters.setdefault('scanned_count', 0)
     counters.setdefault('scanned_size', 0)
+    counters.setdefault('scanned_dirs', 0)
     counters.setdefault('errors', [])
     counters.setdefault('error_count', len(counters['errors']))
     counters['current_path'] = current_path
@@ -80,11 +112,7 @@ def _normalize_skip_prefixes(skip_prefixes):
 
 
 def _should_skip_path(path, normalized_skip_prefixes):
-    """Return True when a path is, or lives under, a configured skip prefix.
-
-    Whole path components are compared, mirroring is_related_path: skipping
-    ``/home/a`` must not also skip the unrelated sibling ``/home/ab``.
-    """
+    """Return True when a path is, or lives under, a configured skip prefix."""
     normalized_path = _normalize_prefix(path)
     for prefix in normalized_skip_prefixes:
         if normalized_path == prefix:
@@ -92,66 +120,6 @@ def _should_skip_path(path, normalized_skip_prefixes):
         if normalized_path.startswith(prefix.rstrip(os.sep) + os.sep):
             return True
     return False
-
-
-def scan_windows_drives(counters, result_callback=None, skip_prefixes=None,
-                        error_callback=None):
-    """Scan all Windows drives when path is '/' on Windows."""
-    all_results = []
-    normalized_skip_prefixes = _normalize_skip_prefixes(skip_prefixes or [])
-
-    _init_counters(counters, '/')
-
-    # Skipped drives are dropped here, so the root entry never advertises a
-    # drive that was not scanned.
-    drives = [f'{letter}:\\' for letter in string.ascii_uppercase
-              if os.path.exists(f'{letter}:\\')
-              and not _should_skip_path(f'{letter}:\\', normalized_skip_prefixes)]
-
-    # Create a root entry that represents "This PC"
-    root_obj = {
-        'p': '/',
-        'f': [],
-        'd': [drive[:2] for drive in drives],
-        't': [],
-        'T': [],
-        's': [],
-        'c': []
-    }
-
-    # Get timestamps for each drive
-    for drive in drives:
-        try:
-            stat = os.stat(drive)
-            root_obj['T'].append([
-                int(stat.st_ctime),
-                int(stat.st_mtime),
-                int(stat.st_atime)
-            ])
-        except OSError as e:
-            root_obj['T'].append([0, 0, 0])
-            _record_error(
-                counters,
-                f"Error accessing directory {drive}: {str(e)}",
-                error_callback,
-            )
-
-    all_results.append(root_obj)
-
-    for drive in drives:
-        counters['current_path'] = drive
-        if result_callback:
-            result_callback(counters)
-        drive_results = scan(
-            drive,
-            counters,
-            result_callback,
-            skip_prefixes=skip_prefixes,
-            error_callback=error_callback,
-        )
-        all_results.extend(drive_results)
-
-    return all_results
 
 
 def _record_error(counters, message, error_callback=None):
@@ -163,104 +131,408 @@ def _record_error(counters, message, error_callback=None):
         error_callback(message, counters)
 
 
-def scan(path, counters, result_callback=None, skip_prefixes=None,
-         error_callback=None):
-    """Scan a directory and return structured data about files and folders."""
-    result = []
-    normalized_skip_prefixes = _normalize_skip_prefixes(skip_prefixes or [])
+class LiveScanTree:
+    """Thread-safe in-memory tree populated incrementally during a BFS scan.
 
-    # Counters accumulate across calls so scanning several Windows drives
-    # reports a single combined total.
-    _init_counters(counters, path)
+    Every discovered directory is indexed immediately and its file counts,
+    logical/local/hardlink-deduped sizes, and subtree ``max_mtime`` are
+    propagated upward to every ancestor so the File Explorer can browse a scan
+    while it is still running.
+    """
 
-    def walk_error(error):
-        error_path = getattr(error, 'filename', None) or path
-        _record_error(
-            counters,
-            f"Error accessing directory {error_path}: {str(error)}",
-            error_callback,
+    def __init__(self, scan_id, scan_path, os_name, device_info=None,
+                 media_id='', media_name=''):
+        self.scan_id = scan_id
+        self.virtual_name = f'live:{scan_id}'
+        self.scan_path = scan_path
+        self.os_name = os_name
+        self.device_info = dict(device_info or {})
+        self.media_id = media_id or ''
+        self.media_name = media_name or ''
+        self.start_time = int(time.time())
+        self.lock = threading.RLock()
+        self.records = []
+        self.index = {}
+        self.parent_of = {}
+        self._seen_inodes = set()
+        self.complete = False
+        self.stopped = False
+
+    def add_record(self, path_obj, parent_path=None):
+        """Append one scanned directory and roll its deltas up to ancestors."""
+        sizes = path_obj.get('s', [])
+        files = path_obj.get('f', [])
+        states = path_obj.get('c', [])
+        times = path_obj.get('t', [])
+        inodes = path_obj.get('i', [])
+        nlinks = path_obj.get('l', [])
+        devs = path_obj.get('v', [])
+        path_str = path_obj.get('p', '')
+        fallback_vol = (
+            path_str[:2].upper()
+            if self.os_name == 'Windows' and len(path_str) >= 2 and path_str[1] == ':'
+            else ''
         )
 
-    for root, dirs, files in os.walk(path, onerror=walk_error):
-        try:
-            if _should_skip_path(root, normalized_skip_prefixes):
-                dirs[:] = []
-                continue
+        delta_s = 0
+        delta_c = len(files)
+        delta_ls = 0
+        delta_lc = 0
+        delta_us = 0
+        max_mtime = 0
 
-            counters['current_path'] = root
-            if result_callback:
-                result_callback(counters)
+        for fi in range(delta_c):
+            sz = sizes[fi] if fi < len(sizes) else 0
+            st = states[fi] if fi < len(states) else None
+            mt = times[fi][1] if fi < len(times) and times[fi] and len(times[fi]) > 1 else 0
+            ino = inodes[fi] if fi < len(inodes) else None
+            nl = nlinks[fi] if fi < len(nlinks) else 1
+            vol = devs[fi] if fi < len(devs) and devs[fi] else fallback_vol
 
-            dirs[:] = [
-                directory
-                for directory in dirs
-                if not _should_skip_path(os.path.join(root, directory), normalized_skip_prefixes)
-            ]
+            delta_s += sz
+            if mt and mt > max_mtime:
+                max_mtime = mt
+            if st != 'not_fully_local':
+                delta_ls += sz
+                delta_lc += 1
+                is_dup = False
+                if ino and nl and nl > 1:
+                    inode_key = (vol, ino)
+                    if inode_key in self._seen_inodes:
+                        is_dup = True
+                    else:
+                        self._seen_inodes.add(inode_key)
+                if not is_dup:
+                    delta_us += sz
 
-            path_obj = {
-                'p': root,
-                'f': [],
-                'd': [],
-                't': [],
-                'T': [],
-                's': [],
-                'c': []
+        path_obj['S'] = delta_s
+        path_obj['C'] = delta_c
+        path_obj['LS'] = delta_ls
+        path_obj['LC'] = delta_lc
+        path_obj['US'] = delta_us
+        path_obj['MM'] = max_mtime
+
+        with self.lock:
+            idx = len(self.records)
+            if idx == 0:
+                path_obj.setdefault('os_name', self.os_name)
+                if self.device_info:
+                    path_obj.setdefault('device_name', self.device_info.get('device_name', ''))
+                    path_obj.setdefault('device_id', self.device_info.get('thumbprint', ''))
+                    path_obj.setdefault('host_name', self.device_info.get('host_name', ''))
+                if self.media_id:
+                    path_obj['media_id'] = self.media_id
+                if self.media_name:
+                    path_obj['media_name'] = self.media_name
+
+            self.records.append(path_obj)
+            self.index[path_obj['p']] = idx
+
+            if parent_path is not None and parent_path in self.index:
+                parent_idx = self.index[parent_path]
+                if parent_idx != idx:
+                    self.parent_of[idx] = parent_idx
+                    cur = parent_idx
+                    while cur is not None:
+                        anc = self.records[cur]
+                        anc['S'] += delta_s
+                        anc['C'] += delta_c
+                        anc['LS'] += delta_ls
+                        anc['LC'] += delta_lc
+                        anc['US'] += delta_us
+                        if max_mtime > anc['MM']:
+                            anc['MM'] = max_mtime
+                        cur = self.parent_of.get(cur)
+
+    def get_record(self, path=None, index=None):
+        with self.lock:
+            if path is not None:
+                idx = self.index.get(path)
+                if idx is None:
+                    return None
+                rec = self.records[idx]
+            elif index is not None:
+                if not (0 <= index < len(self.records)):
+                    return None
+                rec = self.records[index]
+            else:
+                return None
+
+            # Return a shallow copy of the record + child summaries under the lock
+            child_totals = {}
+            for dname in rec.get('d', []):
+                cp = join_snapshot_path(rec['p'], dname, snapshot_os=self.os_name)
+                cidx = self.index.get(cp)
+                if cidx is not None:
+                    cobj = self.records[cidx]
+                    child_totals[dname] = {
+                        'scanned': True,
+                        'S': cobj.get('S', 0),
+                        'C': cobj.get('C', 0),
+                        'LS': cobj.get('LS', 0),
+                        'LC': cobj.get('LC', 0),
+                        'US': cobj.get('US', 0),
+                        'MM': cobj.get('MM', 0),
+                    }
+                else:
+                    child_totals[dname] = {
+                        'scanned': False,
+                        'S': 0, 'C': 0, 'LS': 0, 'LC': 0, 'US': 0, 'MM': 0,
+                    }
+
+            return {
+                'p': rec['p'],
+                'f': list(rec.get('f', [])),
+                's': list(rec.get('s', [])),
+                't': list(rec.get('t', [])),
+                'c': list(rec.get('c', [])),
+                'd': list(rec.get('d', [])),
+                'T': list(rec.get('T', [])),
+                'S': rec.get('S', 0),
+                'C': rec.get('C', 0),
+                'LS': rec.get('LS', 0),
+                'LC': rec.get('LC', 0),
+                'US': rec.get('US', 0),
+                'MM': rec.get('MM', 0),
+                'child_totals': child_totals,
+                'scanned_dirs': len(self.records),
             }
 
-            for file in files:
-                file_path = os.path.join(root, file)
-                if _should_skip_path(file_path, normalized_skip_prefixes):
-                    continue
-                try:
-                    stat = os.stat(file_path)
-                    path_obj['f'].append(file)
-                    path_obj['s'].append(stat.st_size)
-                    path_obj['c'].append(get_cloud_state(stat))
-                    path_obj['t'].append([
-                        int(stat.st_ctime),
-                        int(stat.st_mtime),
-                        int(stat.st_atime)
-                    ])
 
-                    counters['scanned_count'] += 1
-                    counters['scanned_size'] += stat.st_size
+def _scan_bfs(roots, counters, result_callback=None, skip_prefixes=None,
+              error_callback=None, stop_event=None, live_tree=None,
+              root_parent_map=None):
+    """Breadth-first scan built on ``os.scandir``."""
+    result = []
+    normalized_skip_prefixes = _normalize_skip_prefixes(skip_prefixes or [])
+    queue = deque()
+    for root_path in roots:
+        if _should_skip_path(root_path, normalized_skip_prefixes):
+            continue
+        parent = root_parent_map.get(root_path) if root_parent_map else None
+        queue.append((root_path, parent))
 
-                    if result_callback:
-                        result_callback(counters)
+    last_cb_time = 0.0
 
-                except OSError as e:
-                    _record_error(
-                        counters,
-                        f"Error accessing file {file_path}: {str(e)}",
-                        error_callback,
-                    )
+    def maybe_callback(force=False):
+        nonlocal last_cb_time
+        if not result_callback:
+            return
+        now = time.monotonic()
+        if force or (now - last_cb_time) >= 0.25:
+            last_cb_time = now
+            result_callback(counters)
 
-            for directory in dirs:
-                dir_path = os.path.join(root, directory)
-                try:
-                    stat = os.stat(dir_path)
-                    path_obj['d'].append(directory)
-                    path_obj['T'].append([
-                        int(stat.st_ctime),
-                        int(stat.st_mtime),
-                        int(stat.st_atime)
-                    ])
-                except OSError as e:
-                    _record_error(
-                        counters,
-                        f"Error accessing directory {dir_path}: {str(e)}",
-                        error_callback,
-                    )
+    while queue:
+        if stop_event is not None and stop_event.is_set():
+            break
 
-            result.append(path_obj)
+        current_dir, parent_path = queue.popleft()
+        if _should_skip_path(current_dir, normalized_skip_prefixes):
+            continue
+
+        counters['current_path'] = current_dir
+        maybe_callback()
+
+        path_obj = {
+            'p': current_dir,
+            'f': [],
+            'd': [],
+            't': [],
+            'T': [],
+            's': [],
+            'c': [],
+            'i': [],
+            'l': [],
+            'v': [],
+        }
+
+        child_dirs_to_enqueue = []
+        try:
+            with os.scandir(current_dir) as it:
+                for entry in it:
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    entry_path = entry.path
+                    if _should_skip_path(entry_path, normalized_skip_prefixes):
+                        continue
+                    # Skip symlinks and Windows junctions uniformly so neither
+                    # directory loops nor symlink targets are miscounted.
+                    if _is_reparse_dir(entry):
+                        continue
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError as e:
+                        _record_error(
+                            counters,
+                            f"Error accessing {entry_path}: {str(e)}",
+                            error_callback,
+                        )
+                        continue
+
+                    if is_dir:
+                        try:
+                            stat = _stat_entry(entry)
+                            path_obj['d'].append(entry.name)
+                            path_obj['T'].append([
+                                int(stat.st_ctime),
+                                int(stat.st_mtime),
+                                int(stat.st_atime),
+                            ])
+                            child_dirs_to_enqueue.append(entry_path)
+                        except OSError as e:
+                            _record_error(
+                                counters,
+                                f"Error accessing directory {entry_path}: {str(e)}",
+                                error_callback,
+                            )
+                    else:
+                        try:
+                            stat = _stat_entry(entry)
+                            st_ino = getattr(stat, 'st_ino', 0) or 0
+                            st_nlink = getattr(stat, 'st_nlink', 1) or 1
+                            st_dev = getattr(stat, 'st_dev', 0) or 0
+                            # On Windows, DirEntry.stat() uses FindFirstFile data
+                            # where st_ino/st_nlink/st_dev are 0. Query os.stat() only for
+                            # non-trivial files (>= 4KB) when st_ino is missing so
+                            # NTFS hardlink dedup stays accurate without stalling on
+                            # millions of tiny files.
+                            if st_ino == 0 and stat.st_size >= 4096 and platform.system() == 'Windows':
+                                try:
+                                    full_stat = os.stat(entry_path, follow_symlinks=False)
+                                    st_ino = getattr(full_stat, 'st_ino', 0) or 0
+                                    st_nlink = getattr(full_stat, 'st_nlink', 1) or 1
+                                    st_dev = getattr(full_stat, 'st_dev', 0) or 0
+                                except OSError:
+                                    pass
+                            path_obj['f'].append(entry.name)
+                            path_obj['s'].append(stat.st_size)
+                            path_obj['c'].append(get_cloud_state(stat))
+                            path_obj['t'].append([
+                                int(stat.st_ctime),
+                                int(stat.st_mtime),
+                                int(stat.st_atime),
+                            ])
+                            path_obj['i'].append(st_ino)
+                            path_obj['l'].append(st_nlink)
+                            path_obj['v'].append(st_dev)
+                            counters['scanned_count'] += 1
+                            counters['scanned_size'] += stat.st_size
+                        except OSError as e:
+                            _record_error(
+                                counters,
+                                f"Error accessing file {entry_path}: {str(e)}",
+                                error_callback,
+                            )
         except OSError as e:
             _record_error(
                 counters,
-                f"Error accessing directory {root}: {str(e)}",
+                f"Error accessing directory {current_dir}: {str(e)}",
+                error_callback,
+            )
+            continue
+
+        # Sort entries deterministically for cleaner browsing & reproducible tests
+        if path_obj['f']:
+            order = sorted(range(len(path_obj['f'])), key=lambda k: path_obj['f'][k])
+            for key in ('f', 's', 'c', 't', 'i', 'l', 'v'):
+                path_obj[key] = [path_obj[key][k] for k in order]
+
+        if path_obj['d']:
+            order = sorted(range(len(path_obj['d'])), key=lambda k: path_obj['d'][k])
+            path_obj['d'] = [path_obj['d'][k] for k in order]
+            path_obj['T'] = [path_obj['T'][k] for k in order]
+            child_dirs_to_enqueue = [child_dirs_to_enqueue[k] for k in order]
+
+        counters['scanned_dirs'] = counters.get('scanned_dirs', 0) + 1
+        result.append(path_obj)
+        if live_tree is not None:
+            live_tree.add_record(path_obj, parent_path=parent_path)
+
+        for child_path in child_dirs_to_enqueue:
+            queue.append((child_path, current_dir))
+
+        maybe_callback()
+
+    maybe_callback(force=True)
+    return result
+
+
+def scan_windows_drives(counters, result_callback=None, skip_prefixes=None,
+                        error_callback=None, stop_event=None, live_tree=None):
+    """Scan all Windows drives when path is '/' on Windows (BFS)."""
+    normalized_skip_prefixes = _normalize_skip_prefixes(skip_prefixes or [])
+    _init_counters(counters, '/')
+
+    drives = [f'{letter}:\\' for letter in string.ascii_uppercase
+              if os.path.exists(f'{letter}:\\')
+              and not _should_skip_path(f'{letter}:\\', normalized_skip_prefixes)]
+
+    root_obj = {
+        'p': '/',
+        'f': [],
+        'd': [drive[:2] for drive in drives],
+        't': [],
+        'T': [],
+        's': [],
+        'c': [],
+        'i': [],
+        'l': [],
+    }
+
+    for drive in drives:
+        try:
+            stat = os.stat(drive)
+            root_obj['T'].append([
+                int(stat.st_ctime),
+                int(stat.st_mtime),
+                int(stat.st_atime),
+            ])
+        except OSError as e:
+            root_obj['T'].append([0, 0, 0])
+            _record_error(
+                counters,
+                f"Error accessing directory {drive}: {str(e)}",
                 error_callback,
             )
 
-    return result
+    all_results = [root_obj]
+    if live_tree is not None:
+        live_tree.add_record(root_obj, parent_path=None)
+
+    root_parent_map = {drive: '/' for drive in drives}
+    drive_results = _scan_bfs(
+        drives,
+        counters,
+        result_callback=result_callback,
+        skip_prefixes=skip_prefixes,
+        error_callback=error_callback,
+        stop_event=stop_event,
+        live_tree=live_tree,
+        root_parent_map=root_parent_map,
+    )
+    all_results.extend(drive_results)
+    return all_results
+
+
+def scan(path, counters, result_callback=None, skip_prefixes=None,
+         error_callback=None, stop_event=None, live_tree=None):
+    """Scan a directory in BFS order and return structured directory records."""
+    _init_counters(counters, path)
+    return _scan_bfs(
+        [path],
+        counters,
+        result_callback=result_callback,
+        skip_prefixes=skip_prefixes,
+        error_callback=error_callback,
+        stop_event=stop_event,
+        live_tree=live_tree,
+    )
+
+
+def _strip_runtime_fields(item):
+    """Return a clean dict for JSON serialization (without computed S/C/LS/...)."""
+    return {k: v for k, v in item.items() if k not in ('S', 'C', 'LS', 'LC', 'US', 'MM')}
 
 
 def save_scan_result(scan_result, use_index=False):
@@ -269,9 +541,6 @@ def save_scan_result(scan_result, use_index=False):
     snapshot_dir = config.snapshot_dir
     os.makedirs(snapshot_dir, exist_ok=True)
 
-    # A wall-clock second plus an entry count is not unique: two concurrent
-    # scans can produce the same base name and one would overwrite the other
-    # (taking its group log with it), so add a random suffix.
     filename_base = f'snapshot_{int(time.time())}_{len(scan_result)}_{uuid.uuid4().hex[:8]}'
 
     if use_index:
@@ -284,13 +553,14 @@ def save_scan_result(scan_result, use_index=False):
         index_data = []
         with gzip.open(bin_filepath, 'wt', encoding='utf-8') as bin_file:
             for item in scan_result:
-                compressed_item = {k: v for k, v in item.items() if k != 'p'}
-                original_path = item['p']
+                clean = _strip_runtime_fields(item)
+                compressed_item = {k: v for k, v in clean.items() if k != 'p'}
+                original_path = clean['p']
                 compressed_str = json.dumps(compressed_item)
                 bin_file.write(compressed_str + '\n')
                 index_data.append({
                     'p': original_path,
-                    'compressed_length': len(compressed_str)
+                    'compressed_length': len(compressed_str),
                 })
 
         with gzip.open(index_filepath, 'wt', encoding='utf-8') as index_file:
@@ -309,7 +579,7 @@ def save_scan_result(scan_result, use_index=False):
 
     with gzip.open(filepath, 'wt', encoding='utf-8') as f:
         for item in scan_result:
-            f.write(json.dumps(item) + '\n')
+            f.write(json.dumps(_strip_runtime_fields(item)) + '\n')
 
     return {
         'result_file': filename,
@@ -319,8 +589,9 @@ def save_scan_result(scan_result, use_index=False):
 
 def run_scan_to_snapshot(scan_path, use_index=False, counters=None,
                          result_callback=None, skip_prefixes=None, scan_id=None,
-                         run_log=None):
-    """Run a scan, save its snapshot, and durably log its status/errors."""
+                         run_log=None, stop_event=None, live_tree=None,
+                         media_id='', media_name='', auto_index=True):
+    """Run a scan, save its snapshot, optionally index it into SQLite, and log."""
     counters = counters if counters is not None else {}
     start_time = datetime.now()
     counters['skip_prefixes'] = list(skip_prefixes or [])
@@ -342,6 +613,8 @@ def run_scan_to_snapshot(scan_path, use_index=False, counters=None,
                 report_progress,
                 skip_prefixes=skip_prefixes,
                 error_callback=run_log.scan_error,
+                stop_event=stop_event,
+                live_tree=live_tree,
             )
         else:
             scan_result = scan(
@@ -350,7 +623,27 @@ def run_scan_to_snapshot(scan_path, use_index=False, counters=None,
                 report_progress,
                 skip_prefixes=skip_prefixes,
                 error_callback=run_log.scan_error,
+                stop_event=stop_event,
+                live_tree=live_tree,
             )
+
+        was_cancelled = bool(stop_event is not None and stop_event.is_set())
+        if was_cancelled:
+            if live_tree is not None:
+                live_tree.stopped = True
+            finish_time = run_log.cancelled(counters)
+            return {
+                'scan_id': run_log.scan_id,
+                'scan_log': run_log.path,
+                'result_file': None,
+                'result_path': None,
+                'entry_count': len(scan_result),
+                'counters': counters,
+                'start_time': run_log.start_time,
+                'finish_time': finish_time,
+                'duration': scan_duration(run_log.start_time, finish_time),
+                'cancelled': True,
+            }
 
         traversal_finish_time = datetime.now()
 
@@ -367,8 +660,29 @@ def run_scan_to_snapshot(scan_path, use_index=False, counters=None,
             scan_result[0]['os_name'] = system_info['os_name']
             scan_result[0]['start_scan_time'] = int(start_time.timestamp())
             scan_result[0]['finish_scan_time'] = int(traversal_finish_time.timestamp())
+            if media_id:
+                scan_result[0]['media_id'] = media_id
+            if media_name:
+                scan_result[0]['media_name'] = media_name
 
         saved_result = save_scan_result(scan_result, use_index=use_index)
+
+        if auto_index:
+            from .index_db import index_snapshot_records
+            try:
+                st = os.stat(saved_result['result_path'])
+                index_snapshot_records(
+                    saved_result['result_file'],
+                    scan_result,
+                    file_mtime=st.st_mtime,
+                    file_size=st.st_size,
+                )
+            except Exception as index_error:  # noqa: BLE001 - indexing can be rebuilt
+                run_log.scan_error(f'Index update warning: {index_error}', counters)
+
+        if live_tree is not None:
+            live_tree.complete = True
+
         counters['current_path'] = scan_path
         finish_time = run_log.completed(counters, saved_result['result_file'])
     except Exception as error:
@@ -385,5 +699,6 @@ def run_scan_to_snapshot(scan_path, use_index=False, counters=None,
         'start_time': run_log.start_time,
         'finish_time': finish_time,
         'duration': scan_duration(run_log.start_time, finish_time),
+        'cancelled': False,
         **{k: v for k, v in saved_result.items() if k not in {'result_file', 'result_path'}},
     }

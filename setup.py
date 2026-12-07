@@ -15,7 +15,7 @@ setup(
     url="https://github.com/yourusername/fshub",
     packages=find_packages(exclude=("tests", "tests.*")),
     include_package_data=True,
-    package_data={"fshub": ["templates/*.html", "static/*"]},
+    package_data={"fshub": ["templates/*.html", "static/*", "static/**/*"]},
     classifiers=[
         "Development Status :: 3 - Alpha",
         "Intended Audience :: Developers",

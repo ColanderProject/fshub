@@ -99,7 +99,9 @@ def test_group_roundtrip_and_filtering(client, scanned_snapshot, sample_tree):
     assert added.status_code == 200
 
     groups = client.get(f'/api/v1/groups/{scanned_snapshot}').get_json()['groups']
-    assert groups == [{'name': 'keep', 'file_count': 1, 'dir_count': 0, 'total_count': 1}]
+    assert groups == [{
+        'name': 'keep', 'file_count': 1, 'dir_count': 0, 'glob_count': 0, 'total_count': 1,
+    }]
 
     filtered = client.get('/api/v1/getPath', query_string={
         'snapshot': scanned_snapshot,
@@ -120,7 +122,7 @@ def test_group_roundtrip_and_filtering(client, scanned_snapshot, sample_tree):
     client.post('/api/v1/unload_snapshot', json={'filename': scanned_snapshot})
     load(client, scanned_snapshot)
     groups = client.get(f'/api/v1/groups/{scanned_snapshot}').get_json()['groups']
-    assert groups[0]['file_count'] == 0
+    assert groups == []
 
 
 def test_group_endpoints_require_loaded_snapshot(client):

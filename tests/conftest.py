@@ -10,10 +10,11 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from fshub import config as config_module  # noqa: E402
+from fshub import index_db  # noqa: E402
 from fshub.api import backup as backup_module  # noqa: E402
 from fshub.api import hashes as hashes_module  # noqa: E402
 from fshub.api import scans as scans_module  # noqa: E402
-from fshub.api.explorer import loaded_snapshots  # noqa: E402
+from fshub.api.explorer import live_scans  # noqa: E402
 from fshub.web import create_app  # noqa: E402
 
 
@@ -36,7 +37,8 @@ def app(config):
     application = create_app()
     application.config['TESTING'] = True
     yield application
-    loaded_snapshots.clear()
+    live_scans.clear()
+    index_db.clear_index_progress()
     backup_module.backup_tasks.clear()
     hashes_module.hash_tasks.clear()
     with scans_module.scan_lock:

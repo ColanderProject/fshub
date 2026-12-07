@@ -196,14 +196,14 @@ def test_scan_status_and_log_survive_registry_loss(client, sample_tree):
 
 def test_scan_access_errors_are_written_immediately(config, sample_tree, monkeypatch):
     inaccessible = str(sample_tree / 'a.txt')
-    real_stat = scanning.os.stat
+    real_stat = scanning._stat_entry
 
-    def failing_stat(path, *args, **kwargs):
-        if str(path) == inaccessible:
+    def failing_stat(entry):
+        if str(entry.path) == inaccessible:
             raise PermissionError('test denied')
-        return real_stat(path, *args, **kwargs)
+        return real_stat(entry)
 
-    monkeypatch.setattr(scanning.os, 'stat', failing_stat)
+    monkeypatch.setattr(scanning, '_stat_entry', failing_stat)
     result = run_scan_to_snapshot(str(sample_tree))
     records = read_scan_log(result['scan_id'])
 
