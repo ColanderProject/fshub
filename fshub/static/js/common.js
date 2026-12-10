@@ -211,6 +211,18 @@ async function openReplicasModal(fileHash) {
         tbody.appendChild(row);
     });
 
+    (data.ledger_copies || []).forEach((copy) => {
+        const row = document.createElement('tr');
+        row.appendChild(createTextCell(copy.owner_type === 'media' ? 'Portable Media (Ledger)' : 'Device (Ledger)'));
+        row.appendChild(createTextCell(copy.owner_name || copy.owner_id || copy.owner_key));
+        const pcell = createTextCell(copy.full_path, 'path-cell');
+        pcell.title = copy.full_path;
+        row.appendChild(pcell);
+        row.appendChild(createTextCell(formatBytes(copy.size)));
+        row.appendChild(createTextCell(formatTimestamp(copy.timestamp)));
+        tbody.appendChild(row);
+    });
+
     (data.backup_copies || []).forEach((copy) => {
         const row = document.createElement('tr');
         row.appendChild(createTextCell(`Backup (${copy.backup_type})`));

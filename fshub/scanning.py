@@ -17,6 +17,7 @@ import threading
 import time
 import uuid
 
+from . import media as media_mod
 from .config import get_config
 from .scan_logs import MAX_REPORTED_ERRORS, ScanRunLog, scan_duration
 from .utils import get_system_info, join_snapshot_path
@@ -587,19 +588,56 @@ def save_scan_result(scan_result, use_index=False):
     }
 
 
+def _default_host_skip_paths(scan_path):
+    """Return pseudo-filesystems and online portable media mounts to skip on host scans."""
+    skips = []
+    if platform.system() == 'Linux':
+        norm_scan = os.path.normcase(os.path.realpath(scan_path)).rstrip(os.sep) or os.sep
+        if norm_scan == '/':
+            skips.extend(['/proc', '/sys', '/dev', '/run'])
+    try:
+        skips.extend(media_mod.get_portable_mount_paths(exclude_mount=scan_path))
+    except Exception:  # noqa: BLE001
+        pass
+    return skips
+
+
+def _rewrite_records_for_portable_media(scan_result, mount_root):
+    """Convert absolute mount paths inside ``scan_result`` to ``/``-prefixed portable paths."""
+    mount_real = os.path.realpath(mount_root)
+    rewritten = []
+    for rec in scan_result:
+        copy = dict(rec)
+        raw_p = rec.get('p', '')
+        try:
+            copy['p'] = media_mod.to_media_relative_path(mount_real, raw_p)
+        except ValueError:
+            copy['p'] = '/' if raw_p == mount_root else raw_p
+        rewritten.append(copy)
+    return rewritten
+
+
 def run_scan_to_snapshot(scan_path, use_index=False, counters=None,
                          result_callback=None, skip_prefixes=None, scan_id=None,
                          run_log=None, stop_event=None, live_tree=None,
-                         media_id='', media_name='', auto_index=True):
+                         media_id='', media_name='', auto_index=True,
+                         skip_portable_mounts=True):
     """Run a scan, save its snapshot, optionally index it into SQLite, and log."""
     counters = counters if counters is not None else {}
     start_time = datetime.now()
-    counters['skip_prefixes'] = list(skip_prefixes or [])
+
+    effective_skips = list(skip_prefixes or [])
+    if skip_portable_mounts and not media_id:
+        for auto_skip in _default_host_skip_paths(scan_path):
+            if auto_skip not in effective_skips:
+                effective_skips.append(auto_skip)
+
+    counters['skip_prefixes'] = list(effective_skips)
     _init_counters(counters, scan_path)
 
     if run_log is None:
         run_log = ScanRunLog(scan_id)
-        run_log.started(scan_path, use_index=use_index, skip_paths=skip_prefixes)
+        run_log.started(scan_path, use_index=use_index, skip_paths=effective_skips)
 
     def report_progress(current_counters):
         run_log.progress(current_counters)
@@ -611,7 +649,7 @@ def run_scan_to_snapshot(scan_path, use_index=False, counters=None,
             scan_result = scan_windows_drives(
                 counters,
                 report_progress,
-                skip_prefixes=skip_prefixes,
+                skip_prefixes=effective_skips,
                 error_callback=run_log.scan_error,
                 stop_event=stop_event,
                 live_tree=live_tree,
@@ -621,7 +659,7 @@ def run_scan_to_snapshot(scan_path, use_index=False, counters=None,
                 scan_path,
                 counters,
                 report_progress,
-                skip_prefixes=skip_prefixes,
+                skip_prefixes=effective_skips,
                 error_callback=run_log.scan_error,
                 stop_event=stop_event,
                 live_tree=live_tree,
@@ -649,6 +687,16 @@ def run_scan_to_snapshot(scan_path, use_index=False, counters=None,
 
         if scan_result:
             system_info = get_system_info()
+            is_portable_media = False
+            if media_id:
+                reg_media = media_mod.get_media_by_id(media_id)
+                is_portable_media = bool(reg_media is None or reg_media.get('portable', True))
+                if not media_name and reg_media:
+                    media_name = reg_media.get('name', '')
+
+            if is_portable_media:
+                scan_result = _rewrite_records_for_portable_media(scan_result, scan_path)
+
             scan_result[0]['device_name'] = system_info['device_name']
             scan_result[0]['device_id'] = system_info['thumbprint']
             scan_result[0]['cpu_model'] = system_info['cpu_model']
@@ -657,11 +705,13 @@ def run_scan_to_snapshot(scan_path, use_index=False, counters=None,
             scan_result[0]['host_name'] = system_info['host_name']
             scan_result[0]['ip_addr'] = system_info['ip_addr']
             scan_result[0]['mac_addr'] = system_info['mac_addr']
-            scan_result[0]['os_name'] = system_info['os_name']
+            scan_result[0]['os_name'] = 'Portable' if is_portable_media else system_info['os_name']
             scan_result[0]['start_scan_time'] = int(start_time.timestamp())
             scan_result[0]['finish_scan_time'] = int(traversal_finish_time.timestamp())
             if media_id:
                 scan_result[0]['media_id'] = media_id
+                scan_result[0]['portable_media'] = is_portable_media
+                scan_result[0]['scanned_mount_path'] = scan_path
             if media_name:
                 scan_result[0]['media_name'] = media_name
 
