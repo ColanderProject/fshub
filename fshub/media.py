@@ -54,6 +54,9 @@ _stamp_lock = threading.Lock()
 _last_stamp = 0.0
 
 _HEX_RE = re.compile(r'^[0-9a-fA-F]+$')
+_GPT_GUID_RE = re.compile(
+    r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+)
 
 
 def _next_stamp():
@@ -69,11 +72,13 @@ def _next_stamp():
 # --- Normalization & deterministic cross-platform fingerprinting ------------
 
 def normalize_partuuid(value):
-    """Canonical lowercase GPT PARTUUID without braces, or '' if absent."""
+    """Canonical lowercase 128-bit GPT PARTUUID without braces, or '' if absent/MBR."""
     if not isinstance(value, str):
         return ''
     cleaned = value.strip().strip('{}').lower()
-    if not cleaned or cleaned in ('00000000-0000-0000-0000-000000000000',):
+    if not cleaned or cleaned == '00000000-0000-0000-0000-000000000000':
+        return ''
+    if not _GPT_GUID_RE.match(cleaned):
         return ''
     return cleaned
 

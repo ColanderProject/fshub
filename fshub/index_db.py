@@ -1201,6 +1201,9 @@ def append_hash_records(device_id, entries):
     now = int(time.time())
 
     with _write_lock:
+        # Import any remote/synced hash records already on disk before appending
+        # and advancing the file watermark so remote entries are never skipped.
+        sync_hashes_from_disk()
         with gzip.open(log_path, 'at', encoding='utf-8') as f:
             for item in entries:
                 rec = {
@@ -1528,6 +1531,9 @@ def append_ledger_events(owner_key, events):
         })
 
     with _write_lock:
+        # Import any remote/synced ledger events already on disk before appending
+        # and advancing the file watermark so remote events are never skipped.
+        sync_ledger_from_disk()
         with open(log_path, 'a', encoding='utf-8') as f:
             for item in normalized:
                 f.write(json.dumps(item, ensure_ascii=False) + '\n')
@@ -1667,6 +1673,22 @@ def _active_snapshot_cutoffs(con):
         'SELECT owner_key, MAX(scan_finish) AS scan_finish FROM snapshots WHERE is_active = 1 GROUP BY owner_key'
     ).fetchall()
     return {r['owner_key']: int(r['scan_finish'] or 0) for r in rows}
+
+
+def _folder_backup_removed_by_ledger(ledger_state, row):
+    """True if a non-media folder-backup destination was later moved/removed in the ledger."""
+    if row['backup_type'] != 'folder':
+        return False
+    dest = row['dest_path']
+    if not dest:
+        return False
+    backed_at = int(row['backed_up_at'] or 0)
+    owner_key = row['source_device_id'] or ''
+    if owner_key:
+        ev = ledger_state.get((owner_key, dest))
+        if ev is not None and ev['action'] == 'remove' and ev['timestamp'] >= backed_at:
+            return True
+    return False
 
 
 def sync_all_auxiliary_sources():
@@ -2081,13 +2103,16 @@ def _replica_counts_for_hashes(con, hashes, algorithm='sha256'):
     # by snapshots + ledger_events above; backup_copies covers ZIP archives and
     # non-media folder targets so there is one source of truth per medium.
     bak_rows = con.execute(
-        f'''SELECT file_hash, target_name, target_path
+        f'''SELECT file_hash, target_name, target_path, backup_type,
+                   source_device_id, dest_path, backed_up_at
             FROM backup_copies
             WHERE algorithm = ? AND file_hash IN ({placeholders})
               AND NOT (backup_type = 'folder' AND target_media_id != '')''',
         [algorithm, *hashes],
     ).fetchall()
     for r in bak_rows:
+        if _folder_backup_removed_by_ledger(ledger_state, r):
+            continue
         locs[r['file_hash']].add(('backup', r['target_name'], r['target_path']))
 
     return {h: len(v) for h, v in locs.items()}
@@ -2158,15 +2183,20 @@ def query_hash_replicas(file_hash, algorithm='sha256'):
 
         # Only include non-media folder backups and ZIP archives in backup_copies;
         # registered portable media folder copies are tracked via snapshots + ledger_events.
-        backup_copies = [dict(r) for r in con.execute(
+        raw_backup_copies = con.execute(
             '''SELECT run_id, backup_name, target_name, target_media_id, target_path,
-                      backup_type, src_path, dest_path, dest_rel_path, size, backed_up_at
+                      backup_type, source_device_id, src_path, dest_path, dest_rel_path,
+                      size, backed_up_at
                FROM backup_copies
                WHERE algorithm = ? AND file_hash = ?
                  AND NOT (backup_type = 'folder' AND target_media_id != '')
                ORDER BY backed_up_at DESC''',
             (algorithm, file_hash),
-        ).fetchall()]
+        ).fetchall()
+        backup_copies = [
+            dict(r) for r in raw_backup_copies
+            if not _folder_backup_removed_by_ledger(ledger_state, r)
+        ]
 
         distinct_locations = set()
         for c in snap_copies:
@@ -2381,13 +2411,16 @@ def analyze_retirement(snapshot_filename, filter_in=None, filter_out=None,
 
         bak_rows = con.execute(
             '''SELECT file_hash, backup_name, target_name, target_media_id,
-                      target_path, dest_path, dest_rel_path
+                      target_path, backup_type, source_device_id, dest_path,
+                      dest_rel_path, backed_up_at
                FROM backup_copies
                WHERE algorithm = ? AND file_hash IS NOT NULL
                  AND NOT (backup_type = 'folder' AND target_media_id != '')''',
             (algorithm,),
         ).fetchall()
         for r in bak_rows:
+            if _folder_backup_removed_by_ledger(ledger_state, r):
+                continue
             other_locations.setdefault(r['file_hash'], []).append({
                 'kind': 'backup',
                 'target_name': r['target_name'],

@@ -61,10 +61,12 @@ def test_cross_platform_volume_fingerprint_stability():
     fat_win, _ = media_mod.compute_volume_fingerprint(fs_uuid='5dcf01b7', fs_type='FAT32')
     assert fat_linux == fat_win and fat_linux.startswith('vol_')
 
-    # MBR NTFS (no PARTUUID): Linux 64-bit serial vs Windows 32-bit low serial + exact size
-    mbr_linux_fp, _ = media_mod.compute_volume_fingerprint(
-        partuuid='', fs_uuid='90FABB5CFABB3D72', fs_type='ntfs3', size_bytes=4000768327680,
+    # MBR NTFS (no PARTUUID, or Linux MBR pseudo-PARTUUID like 1234abcd-01):
+    # Linux 64-bit serial vs Windows 32-bit low serial + exact size produce the same ID
+    mbr_linux_fp, mbr_comps = media_mod.compute_volume_fingerprint(
+        partuuid='1234abcd-01', fs_uuid='90FABB5CFABB3D72', fs_type='ntfs3', size_bytes=4000768327680,
     )
+    assert mbr_comps['partuuid'] == ''
     mbr_win_fp, _ = media_mod.compute_volume_fingerprint(
         partuuid='', fs_uuid='FABB3D72', fs_type='NTFS', size_bytes=4000768327680,
     )
@@ -508,4 +510,130 @@ def test_posix_literal_backslash_preserved_in_portable_paths(tmp_path):
     assert rel == '/dir\\with\\backslash/odd\\name.bin'
     resolved = media_mod.from_media_relative_path(str(mount), rel)
     assert os.path.realpath(resolved) == os.path.realpath(str(fp))
+
+
+def test_offline_bound_media_rejects_arbitrary_path_scan(client, tmp_path):
+    """An offline bound portable medium must not accept an unrelated local path."""
+    usb = tmp_path / 'usb_offline'
+    usb.mkdir()
+    media_id = client.post('/api/v1/media/register', json={
+        'name': 'OfflineUSB', 'mount_path': str(usb), 'write_marker': True,
+    }).get_json()['media']['media_id']
+
+    # Unmount / remove the media directory so it is offline
+    (usb / media_mod.MARKER_FILENAME).unlink()
+    usb.rmdir()
+
+    unrelated = tmp_path / 'local_dir'
+    unrelated.mkdir()
+    resp = client.post('/api/v1/scan', json={'path': str(unrelated), 'media_id': media_id})
+    assert resp.status_code == 400
+    assert 'offline' in resp.get_json()['error'].lower()
+
+
+def test_explicit_paths_resolve_portable_owner_skip_anchor_and_reject_overlap(client, tmp_path):
+    """Explicit paths inside an online portable medium resolve ownership to media:<id>,
+    never delete .fshub_media.json, and reject overlapping source/destination transfers."""
+    usb_a = tmp_path / 'exp_usb_a'
+    usb_b = tmp_path / 'exp_usb_b'
+    (usb_a / 'models').mkdir(parents=True)
+    usb_b.mkdir()
+    payload = b'explicit-media-weights'
+    h = hashlib.sha256(payload).hexdigest()
+    (usb_a / 'models' / 'w.bin').write_bytes(payload)
+
+    id_a = client.post('/api/v1/media/register', json={
+        'name': 'ExpA', 'mount_path': str(usb_a), 'write_marker': True,
+    }).get_json()['media']['media_id']
+    id_b = client.post('/api/v1/media/register', json={
+        'name': 'ExpB', 'mount_path': str(usb_b), 'write_marker': True,
+    }).get_json()['media']['media_id']
+
+    snap_a = run_scan_to_snapshot(str(usb_a), media_id=id_a, media_name='ExpA')['result_file']
+    ht = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap_a})
+    assert _wait_for_hash(client, ht.get_json()['task_id'])['status'] == 'completed'
+    assert client.get(f'/api/v1/replicas/{h}').get_json()['location_count'] == 1
+
+    # Move entire usb_a via explicit path to usb_b: anchor must survive on usb_a,
+    # and removal must be recorded under media:id_a (so location_count stays 1, on id_b).
+    mv = client.post('/api/v1/transfer', json={
+        'paths': [str(usb_a)],
+        'target_media_id': id_b,
+        'target_subpath': 'migrated',
+        'mode': 'move',
+    })
+    assert mv.status_code == 200
+    st = _wait_for_backup(client, mv.get_json()['task_id'])
+    assert st['status'] == 'completed'
+    assert (usb_a / media_mod.MARKER_FILENAME).is_file()
+    assert not (usb_a / 'models' / 'w.bin').exists()
+
+    rep = client.get(f'/api/v1/replicas/{h}').get_json()
+    assert rep['location_count'] == 1
+    assert rep['snapshot_copies'] == []
+    assert len(rep['ledger_copies']) == 1
+    assert rep['ledger_copies'][0]['media_id'] == id_b
+
+    # Overlapping transfer rejection: /foo.bin + /archive/foo.bin into /archive
+    ov_usb = tmp_path / 'ov_usb'
+    (ov_usb / 'archive').mkdir(parents=True)
+    (ov_usb / 'foo.bin').write_bytes(b'first')
+    (ov_usb / 'archive' / 'foo.bin').write_bytes(b'second')
+    ov_id = client.post('/api/v1/media/register', json={
+        'name': 'OvUSB', 'mount_path': str(ov_usb), 'write_marker': True,
+    }).get_json()['media']['media_id']
+    ov_snap = run_scan_to_snapshot(str(ov_usb), media_id=ov_id, media_name='OvUSB')['result_file']
+
+    bad_ov = client.post('/api/v1/backup/folder', json={
+        'snapshot_filename': ov_snap,
+        'target_media_id': ov_id,
+        'target_subpath': 'archive',
+        'mode': 'move',
+    })
+    assert bad_ov.status_code == 400
+    assert 'Overlapping' in bad_ov.get_json()['error']
+    assert (ov_usb / 'archive' / 'foo.bin').read_bytes() == b'second'
+
+
+def test_append_ledger_imports_remote_events_before_advancing_watermark(config):
+    """Remote events synced onto disk before a local append must not be skipped."""
+    owner_key = 'media:media_remote_sync'
+    ledger_path = index_db._ledger_file(owner_key)
+    os.makedirs(os.path.dirname(ledger_path), exist_ok=True)
+    remote_ev = {
+        'event_id': 'ev_remote_001',
+        'timestamp': 1700000010,
+        'action': 'add',
+        'owner_key': owner_key,
+        'owner_type': 'media',
+        'owner_id': 'media_remote_sync',
+        'owner_name': 'RemoteUSB',
+        'path': '/remote.bin',
+        'size': 123,
+        'mtime': 1700000000,
+        'file_hash': 'a' * 64,
+        'algorithm': 'sha256',
+    }
+    with open(ledger_path, 'w', encoding='utf-8') as f:
+        f.write(json.dumps(remote_ev) + '\n')
+
+    # Local append occurs without a prior query calling sync_ledger_from_disk()
+    index_db.append_ledger_events(owner_key, [{
+        'event_id': 'ev_local_002',
+        'timestamp': 1700000020,
+        'action': 'add',
+        'owner_key': owner_key,
+        'owner_type': 'media',
+        'owner_id': 'media_remote_sync',
+        'owner_name': 'RemoteUSB',
+        'path': '/local.bin',
+        'size': 456,
+        'mtime': 1700000000,
+        'file_hash': 'b' * 64,
+        'algorithm': 'sha256',
+    }])
+
+    assert index_db.query_hash_replicas('a' * 64)['location_count'] == 1
+    assert index_db.query_hash_replicas('b' * 64)['location_count'] == 1
+
 

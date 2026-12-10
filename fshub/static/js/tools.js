@@ -194,7 +194,7 @@ async function loadMediaList() {
                     btn.addEventListener('click', () => {
                         document.getElementById('media-name').value = v.label || 'External-Disk';
                         document.getElementById('media-mount-path').value = v.mount_path || '';
-                        document.getElementById('media-type').value = v.is_removable ? 'External HDD' : 'Internal Disk';
+                        document.getElementById('media-type').value = 'External HDD';
                         document.getElementById('media-name').focus();
                     });
                     stCell.appendChild(btn);

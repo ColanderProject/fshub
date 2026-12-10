@@ -87,10 +87,15 @@ def start_scan():
         is_portable = bool(reg_media is None or reg_media.get('portable', True))
         if is_portable:
             resolved_mount = media_mod.resolve_media_mount_path(media_id)
+            is_bound_media = bool(
+                reg_media and (reg_media.get('volume_fingerprint') or reg_media.get('has_marker'))
+            )
             if not scan_path:
                 if not resolved_mount:
                     return jsonify({'error': f"Portable media '{media_name or media_id}' is currently offline"}), 400
                 scan_path = resolved_mount
+            elif is_bound_media and not resolved_mount:
+                return jsonify({'error': f"Portable media '{media_name or media_id}' is currently offline"}), 400
             elif resolved_mount:
                 norm_scan = os.path.normcase(os.path.realpath(scan_path)).rstrip(os.sep) or os.sep
                 norm_mount = os.path.normcase(os.path.realpath(resolved_mount)).rstrip(os.sep) or os.sep

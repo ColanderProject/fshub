@@ -634,6 +634,13 @@ def run_scan_to_snapshot(scan_path, use_index=False, counters=None,
             media_name = reg_media.get('name', '')
         if is_portable_media:
             resolved_mount = media_mod.resolve_media_mount_path(media_id)
+            is_bound_media = bool(
+                reg_media and (reg_media.get('volume_fingerprint') or reg_media.get('has_marker'))
+            )
+            if is_bound_media and not resolved_mount:
+                raise ValueError(
+                    f"Portable media '{media_name or media_id}' is currently offline"
+                )
             if resolved_mount:
                 norm_scan = os.path.normcase(os.path.realpath(scan_path)).rstrip(os.sep) or os.sep
                 norm_mount = os.path.normcase(os.path.realpath(resolved_mount)).rstrip(os.sep) or os.sep
