@@ -141,9 +141,14 @@ def compute_volume_fingerprint(partuuid='', fs_uuid='', fs_type='', size_bytes=0
     }
 
     # Prefer GPT PARTUUID first because Linux and Windows expose the exact same
-    # 128-bit GUID even when Windows hides the high 32 bits of an NTFS serial.
+    # 128-bit GUID. For MBR NTFS disks (no PARTUUID), Windows' standard Win32
+    # API exposes only the low 32 bits of the 64-bit NTFS serial while Linux
+    # exposes all 64 bits, so pair the shared low-32 serial with exact partition
+    # size to keep the fingerprint identical across both OSes.
     if norm_partuuid:
         material = f'v1|partuuid|{norm_partuuid}'
+    elif norm_fs_type == 'ntfs' and ntfs_low32:
+        material = f'v1|ntfs_low32|{ntfs_low32}|size={size_int}'
     elif norm_fs_uuid:
         material = f'v1|fsuuid|{norm_fs_type}|{norm_fs_uuid}'
     else:
@@ -863,6 +868,14 @@ def register_media(name, mount_path='', media_type='External HDD', portable=True
 
     record['has_marker'] = marker_written or bool(vol_info and vol_info.get('marker'))
 
+    if mount_path and not record['volume_fingerprint'] and not record['has_marker']:
+        detail = f' ({marker_error})' if marker_error else ''
+        raise ValueError(
+            'Cannot bind this mount path reliably across machines: no partition '
+            'fingerprint was detected and no .fshub_media.json anchor is present'
+            f'{detail}. Enable write_marker or select a block-device mount root.'
+        )
+
     os.makedirs(get_config().devices_dir, exist_ok=True)
     with _registry_lock:
         with open(_registry_path(), 'a', encoding='utf-8') as f:
@@ -928,12 +941,17 @@ def to_media_relative_path(mount_root, full_path):
         return '/'
     if rel == '..' or rel.startswith('..' + os.sep):
         raise ValueError(f'Path {full_path!r} is outside media root {mount_root!r}')
-    return '/' + rel.replace('\\', '/').lstrip('/')
+    if os.sep == '\\':
+        rel = rel.replace('\\', '/')
+    return '/' + rel.lstrip('/')
 
 
 def from_media_relative_path(mount_root, rel_path):
     """Resolve a portable ``/``-prefixed media path onto the local ``mount_root``."""
-    parts = [p for p in (rel_path or '').replace('\\', '/').split('/') if p and p != '.']
+    raw = rel_path or ''
+    if os.sep == '\\':
+        raw = raw.replace('\\', '/')
+    parts = [p for p in raw.split('/') if p and p != '.']
     if any(p == '..' for p in parts):
         raise ValueError(f'Invalid media relative path: {rel_path!r}')
     if not parts:

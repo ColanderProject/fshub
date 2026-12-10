@@ -1639,31 +1639,34 @@ def sync_ledger_from_disk():
             con.close()
 
 
-def _latest_ledger_state_map(con, algorithm='sha256', hashes=None):
+def _latest_ledger_state_map(con, algorithm='sha256'):
     """Replay ``ledger_events`` chronologically into latest state per ``(owner_key, path)``.
 
-    Returns ``{(owner_key, path): row_dict}``.
+    Always replays every event for ``algorithm`` before callers filter by hash,
+    so a later overwrite with a different hash at the same ``(owner_key, path)``
+    properly supersedes the earlier hash.
     """
-    sql = '''
-        SELECT event_id, timestamp, action, owner_key, owner_type, owner_id,
-               owner_name, path, size, mtime, file_hash, algorithm,
-               run_id, related_owner_key, related_path
-        FROM ledger_events
-        WHERE algorithm = ?
-    '''
-    params = [algorithm]
-    if hashes is not None:
-        if not hashes:
-            return {}
-        placeholders = ','.join('?' for _ in hashes)
-        sql += f' AND (file_hash IN ({placeholders}) OR action = \'remove\')'
-        params.extend(hashes)
-    sql += ' ORDER BY timestamp ASC, id ASC'
-
+    rows = con.execute(
+        '''SELECT event_id, timestamp, action, owner_key, owner_type, owner_id,
+                  owner_name, path, size, mtime, file_hash, algorithm,
+                  run_id, related_owner_key, related_path
+           FROM ledger_events
+           WHERE algorithm = ?
+           ORDER BY timestamp ASC, id ASC''',
+        (algorithm,),
+    )
     state = {}
-    for row in con.execute(sql, params):
+    for row in rows:
         state[(row['owner_key'], row['path'])] = dict(row)
     return state
+
+
+def _active_snapshot_cutoffs(con):
+    """Return ``{owner_key: max_scan_finish}`` across all active snapshots."""
+    rows = con.execute(
+        'SELECT owner_key, MAX(scan_finish) AS scan_finish FROM snapshots WHERE is_active = 1 GROUP BY owner_key'
+    ).fetchall()
+    return {r['owner_key']: int(r['scan_finish'] or 0) for r in rows}
 
 
 def sync_all_auxiliary_sources():
@@ -2043,8 +2046,8 @@ def _replica_counts_for_hashes(con, hashes, algorithm='sha256'):
     placeholders = ','.join('?' for _ in hashes)
     locs = {h: set() for h in hashes}
 
-    ledger_state = _latest_ledger_state_map(con, algorithm=algorithm, hashes=list(hashes))
-    snap_finish_by_owner = {}
+    ledger_state = _latest_ledger_state_map(con, algorithm=algorithm)
+    snap_finish_by_owner = _active_snapshot_cutoffs(con)
 
     snap_rows = con.execute(
         f'''SELECT h.full_hash, s.owner_key, s.scan_finish, f.full_path
@@ -2062,30 +2065,30 @@ def _replica_counts_for_hashes(con, hashes, algorithm='sha256'):
     for r in snap_rows:
         owner_key = r['owner_key']
         snap_finish = int(r['scan_finish'] or 0)
-        snap_finish_by_owner[owner_key] = max(snap_finish_by_owner.get(owner_key, 0), snap_finish)
         ev = ledger_state.get((owner_key, r['full_path']))
         if ev is not None and ev['timestamp'] >= snap_finish:
             if ev['action'] == 'remove' or ev.get('file_hash') != r['full_hash']:
                 continue
         locs[r['full_hash']].add(('owner', owner_key))
 
-    # Overlay ledger 'add' events (newly copied/moved files not yet in a newer snapshot)
+    # Overlay ledger 'add' events newer than the owner's latest active snapshot
     for (owner_key, _path), ev in ledger_state.items():
         if ev['action'] == 'add' and ev.get('file_hash') in locs:
             if ev['timestamp'] >= snap_finish_by_owner.get(owner_key, 0):
                 locs[ev['file_hash']].add(('owner', owner_key))
 
+    # Folder transfers targeting a registered portable medium are tracked authoritatively
+    # by snapshots + ledger_events above; backup_copies covers ZIP archives and
+    # non-media folder targets so there is one source of truth per medium.
     bak_rows = con.execute(
-        f'''SELECT file_hash, target_media_id, target_name, target_path, backup_type
+        f'''SELECT file_hash, target_name, target_path
             FROM backup_copies
-            WHERE algorithm = ? AND file_hash IN ({placeholders})''',
+            WHERE algorithm = ? AND file_hash IN ({placeholders})
+              AND NOT (backup_type = 'folder' AND target_media_id != '')''',
         [algorithm, *hashes],
     ).fetchall()
     for r in bak_rows:
-        if r['target_media_id'] and r['backup_type'] == 'folder':
-            locs[r['file_hash']].add(('owner', f"media:{r['target_media_id']}"))
-        else:
-            locs[r['file_hash']].add(('backup', r['target_name'], r['target_path']))
+        locs[r['file_hash']].add(('backup', r['target_name'], r['target_path']))
 
     return {h: len(v) for h, v in locs.items()}
 
@@ -2096,11 +2099,8 @@ def query_hash_replicas(file_hash, algorithm='sha256'):
     sync_all_auxiliary_sources()
     con = _connect()
     try:
-        ledger_state = _latest_ledger_state_map(con, algorithm=algorithm, hashes=[file_hash])
-        active_finish_rows = con.execute(
-            'SELECT owner_key, MAX(scan_finish) AS scan_finish FROM snapshots WHERE is_active = 1 GROUP BY owner_key'
-        ).fetchall()
-        snap_finish_by_owner = {r['owner_key']: int(r['scan_finish'] or 0) for r in active_finish_rows}
+        ledger_state = _latest_ledger_state_map(con, algorithm=algorithm)
+        snap_finish_by_owner = _active_snapshot_cutoffs(con)
 
         raw_snap_copies = [dict(r) for r in con.execute(
             '''SELECT s.owner_key, s.device_id, s.device_name, s.media_id, s.media_name,
@@ -2156,11 +2156,14 @@ def query_hash_replicas(file_hash, algorithm='sha256'):
             })
             seen_owner_paths.add((owner_key, path))
 
+        # Only include non-media folder backups and ZIP archives in backup_copies;
+        # registered portable media folder copies are tracked via snapshots + ledger_events.
         backup_copies = [dict(r) for r in con.execute(
             '''SELECT run_id, backup_name, target_name, target_media_id, target_path,
                       backup_type, src_path, dest_path, dest_rel_path, size, backed_up_at
                FROM backup_copies
                WHERE algorithm = ? AND file_hash = ?
+                 AND NOT (backup_type = 'folder' AND target_media_id != '')
                ORDER BY backed_up_at DESC''',
             (algorithm, file_hash),
         ).fetchall()]
@@ -2171,10 +2174,7 @@ def query_hash_replicas(file_hash, algorithm='sha256'):
         for lc in ledger_copies:
             distinct_locations.add(('owner', lc['owner_key']))
         for b in backup_copies:
-            if b.get('target_media_id') and b.get('backup_type') == 'folder':
-                distinct_locations.add(('owner', f"media:{b['target_media_id']}"))
-            else:
-                distinct_locations.add(('backup', b['target_name'], b['target_path']))
+            distinct_locations.add(('backup', b['target_name'], b['target_path']))
 
         return {
             'hash': file_hash,
@@ -2329,6 +2329,7 @@ def analyze_retirement(snapshot_filename, filter_in=None, filter_out=None,
     con = _connect()
     try:
         ledger_state = _latest_ledger_state_map(con, algorithm=algorithm)
+        snap_finish_by_owner = _active_snapshot_cutoffs(con)
         other_locations = {}
 
         snap_rows = con.execute(
@@ -2362,9 +2363,11 @@ def analyze_retirement(snapshot_filename, filter_in=None, filter_out=None,
                 'path': r['full_path'],
             })
 
-        # Include ledger 'add' events on other owners (e.g. moved/copied to portable media)
+        # Include ledger 'add' events on other owners newer than their active snapshot
         for (owner_key, path), ev in ledger_state.items():
             if owner_key in exclude_owners:
+                continue
+            if ev['timestamp'] < snap_finish_by_owner.get(owner_key, 0):
                 continue
             if ev['action'] == 'add' and ev.get('file_hash'):
                 other_locations.setdefault(ev['file_hash'], []).append({
@@ -2380,12 +2383,11 @@ def analyze_retirement(snapshot_filename, filter_in=None, filter_out=None,
             '''SELECT file_hash, backup_name, target_name, target_media_id,
                       target_path, dest_path, dest_rel_path
                FROM backup_copies
-               WHERE algorithm = ? AND file_hash IS NOT NULL''',
+               WHERE algorithm = ? AND file_hash IS NOT NULL
+                 AND NOT (backup_type = 'folder' AND target_media_id != '')''',
             (algorithm,),
         ).fetchall()
         for r in bak_rows:
-            if r['target_media_id'] and f"media:{r['target_media_id']}" in exclude_owners:
-                continue
             other_locations.setdefault(r['file_hash'], []).append({
                 'kind': 'backup',
                 'target_name': r['target_name'],

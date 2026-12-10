@@ -61,6 +61,20 @@ def test_cross_platform_volume_fingerprint_stability():
     fat_win, _ = media_mod.compute_volume_fingerprint(fs_uuid='5dcf01b7', fs_type='FAT32')
     assert fat_linux == fat_win and fat_linux.startswith('vol_')
 
+    # MBR NTFS (no PARTUUID): Linux 64-bit serial vs Windows 32-bit low serial + exact size
+    mbr_linux_fp, _ = media_mod.compute_volume_fingerprint(
+        partuuid='', fs_uuid='90FABB5CFABB3D72', fs_type='ntfs3', size_bytes=4000768327680,
+    )
+    mbr_win_fp, _ = media_mod.compute_volume_fingerprint(
+        partuuid='', fs_uuid='FABB3D72', fs_type='NTFS', size_bytes=4000768327680,
+    )
+    assert mbr_linux_fp == mbr_win_fp and mbr_linux_fp.startswith('vol_')
+    # Different partition size with same 32-bit serial does not collide
+    mbr_other_fp, _ = media_mod.compute_volume_fingerprint(
+        partuuid='', fs_uuid='FABB3D72', fs_type='NTFS', size_bytes=1000000000000,
+    )
+    assert mbr_other_fp != mbr_linux_fp
+
 
 def test_media_register_anchor_and_online_resolution(client, tmp_path):
     """Registering a mounted path writes .fshub_media.json and resolves online across lookups."""
@@ -296,3 +310,202 @@ def test_transfer_rejects_path_traversal_and_invalid_modes(client, tmp_path):
         'mode': 'move',
     })
     assert bad_zip.status_code == 400
+
+
+# --- PR #5 review regression tests ------------------------------------------
+
+
+def test_register_rejects_markerless_non_block_mount(client, tmp_path):
+    """Registering an arbitrary folder without a volume fingerprint or marker must fail clearly."""
+    folder = tmp_path / 'plain_nas_dir'
+    folder.mkdir()
+    resp = client.post('/api/v1/media/register', json={
+        'name': 'MarkerlessNAS',
+        'mount_path': str(folder),
+        'write_marker': False,
+    })
+    assert resp.status_code == 400
+    assert 'Cannot bind' in resp.get_json()['error']
+
+
+def test_portable_media_scan_rejects_subdirectory(client, tmp_path):
+    """Portable media snapshots must start at the registered mount root, not a subdirectory."""
+    usb = tmp_path / 'usb_root'
+    sub = usb / 'models'
+    sub.mkdir(parents=True)
+    (sub / 'm.bin').write_bytes(b'data')
+
+    media_id = client.post('/api/v1/media/register', json={
+        'name': 'RootOnlyUSB', 'mount_path': str(usb), 'write_marker': True,
+    }).get_json()['media']['media_id']
+
+    resp = client.post('/api/v1/scan', json={
+        'path': str(sub),
+        'media_id': media_id,
+    })
+    assert resp.status_code == 400
+    assert 'mount root' in resp.get_json()['error']
+
+
+def test_explicit_paths_ignore_unrelated_snapshot_and_preserve_anchor(client, tmp_path):
+    """Explicit local paths ignore incidental snapshot selection; media-to-media copy
+    never overwrites the destination's .fshub_media.json anchor."""
+    usb_a = tmp_path / 'usb_a'
+    usb_b = tmp_path / 'usb_b'
+    usb_a.mkdir()
+    usb_b.mkdir()
+    (usb_a / 'keep.bin').write_bytes(b'from-usb-a')
+
+    id_a = client.post('/api/v1/media/register', json={
+        'name': 'USB-A', 'mount_path': str(usb_a), 'write_marker': True,
+    }).get_json()['media']['media_id']
+    id_b = client.post('/api/v1/media/register', json={
+        'name': 'USB-B', 'mount_path': str(usb_b), 'write_marker': True,
+    }).get_json()['media']['media_id']
+
+    snap_a = run_scan_to_snapshot(str(usb_a), media_id=id_a, media_name='USB-A')['result_file']
+
+    # 1. Explicit local path succeeds even when a portable snapshot is still selected in UI
+    local_file = tmp_path / 'local_only.bin'
+    local_file.write_bytes(b'local-content')
+    resp = client.post('/api/v1/transfer', json={
+        'snapshot_filename': snap_a,
+        'paths': [str(local_file)],
+        'target_media_id': id_b,
+        'target_subpath': 'from_local',
+        'mode': 'copy',
+    })
+    assert resp.status_code == 200
+    assert _wait_for_backup(client, resp.get_json()['task_id'])['status'] == 'completed'
+    assert list((usb_b / 'from_local').rglob('local_only.bin'))
+
+    # 2. Copying portable snapshot A onto portable medium B root never clobbers B's anchor
+    resp2 = client.post('/api/v1/backup/folder', json={
+        'snapshot_filename': snap_a,
+        'target_media_id': id_b,
+        'target_subpath': '',
+        'mode': 'copy',
+    })
+    assert resp2.status_code == 200
+    assert _wait_for_backup(client, resp2.get_json()['task_id'])['status'] == 'completed'
+    assert (usb_b / 'keep.bin').read_bytes() == b'from-usb-a'
+    anchor_b = json.loads((usb_b / media_mod.MARKER_FILENAME).read_text(encoding='utf-8'))
+    assert anchor_b['media_id'] == id_b
+
+
+def test_move_keeps_source_on_fsync_failure(client, tmp_path, monkeypatch):
+    """If os.fsync fails in move mode, the transfer must fail and keep the source file."""
+    import fshub.api.backup as backup_module
+
+    src = tmp_path / 'precious.bin'
+    src.write_bytes(b'do-not-lose')
+    usb = tmp_path / 'usb_fsync'
+    usb.mkdir()
+    media_id = client.post('/api/v1/media/register', json={
+        'name': 'FsyncUSB', 'mount_path': str(usb), 'write_marker': True,
+    }).get_json()['media']['media_id']
+
+    def failing_fsync(_fd):
+        raise OSError('simulated USB write flush failure')
+
+    monkeypatch.setattr(backup_module.os, 'fsync', failing_fsync)
+
+    resp = client.post('/api/v1/transfer', json={
+        'paths': [str(src)],
+        'target_media_id': media_id,
+        'mode': 'move',
+    })
+    assert resp.status_code == 200
+    st = _wait_for_backup(client, resp.get_json()['task_id'])
+    assert st['status'] == 'completed_with_errors'
+    assert st['failed_files'] == 1
+    assert st['removed_source_files'] == 0
+    assert src.read_bytes() == b'do-not-lose'
+
+
+def test_ledger_overwrite_rescan_cutoff_and_media_to_media_move_accounting(client, tmp_path):
+    """Verify replica accuracy across:
+    1) overwriting a path with a new hash supersedes the old hash,
+    2) moving from USB-A to USB-B leaves location_count == 1 (no stale backup_copies ghost),
+    3) deleting a file on USB and rescanning cuts off old ledger adds in both
+       replica queries and retirement analysis."""
+    src_dir = tmp_path / 'src_acct'
+    src_dir.mkdir()
+    f = src_dir / 'data.bin'
+    v1 = b'version-1-payload'
+    v2 = b'version-2-payload-updated'
+    h1 = hashlib.sha256(v1).hexdigest()
+    h2 = hashlib.sha256(v2).hexdigest()
+    f.write_bytes(v1)
+
+    usb_a = tmp_path / 'usb_acct_a'
+    usb_b = tmp_path / 'usb_acct_b'
+    usb_a.mkdir()
+    usb_b.mkdir()
+    id_a = client.post('/api/v1/media/register', json={
+        'name': 'USB-A', 'mount_path': str(usb_a), 'write_marker': True,
+    }).get_json()['media']['media_id']
+    id_b = client.post('/api/v1/media/register', json={
+        'name': 'USB-B', 'mount_path': str(usb_b), 'write_marker': True,
+    }).get_json()['media']['media_id']
+
+    # Copy v1 to USB-A, then overwrite with v2 at the same destination path
+    r1 = client.post('/api/v1/transfer', json={
+        'paths': [str(f)], 'target_media_id': id_a, 'target_subpath': 'slot', 'mode': 'copy',
+    })
+    assert _wait_for_backup(client, r1.get_json()['task_id'])['status'] == 'completed'
+    assert client.get(f'/api/v1/replicas/{h1}').get_json()['location_count'] == 1
+
+    f.write_bytes(v2)
+    r2 = client.post('/api/v1/transfer', json={
+        'paths': [str(f)], 'target_media_id': id_a, 'target_subpath': 'slot', 'mode': 'copy',
+    })
+    assert _wait_for_backup(client, r2.get_json()['task_id'])['status'] == 'completed'
+    # Overwritten v1 must no longer appear as a live replica on USB-A
+    assert client.get(f'/api/v1/replicas/{h1}').get_json()['location_count'] == 0
+    assert client.get(f'/api/v1/replicas/{h2}').get_json()['location_count'] == 1
+
+    # Scan USB-A and move its copy of v2 to USB-B
+    snap_a = run_scan_to_snapshot(str(usb_a), media_id=id_a, media_name='USB-A')['result_file']
+    mv_ab = client.post('/api/v1/backup/folder', json={
+        'snapshot_filename': snap_a, 'target_media_id': id_b, 'target_subpath': 'migrated', 'mode': 'move',
+    })
+    assert _wait_for_backup(client, mv_ab.get_json()['task_id'])['status'] == 'completed'
+    rep_after_ab = client.get(f'/api/v1/replicas/{h2}').get_json()
+    assert rep_after_ab['location_count'] == 1
+    assert rep_after_ab['snapshot_copies'] == []
+    assert rep_after_ab['backup_copies'] == []
+    assert len(rep_after_ab['ledger_copies']) == 1
+    assert rep_after_ab['ledger_copies'][0]['media_id'] == id_b
+
+    # Now delete the file from USB-B and take a newer snapshot of USB-B -> ledger add is cut off
+    for p in (usb_b / 'migrated').rglob('data.bin'):
+        p.unlink()
+    time.sleep(1.1)  # ensure newer integer scan_finish timestamp than ledger event
+    run_scan_to_snapshot(str(usb_b), media_id=id_b, media_name='USB-B')
+
+    # Local host snapshot of src_dir (which still has v2) should see 0 external copies
+    host_snap = run_scan_to_snapshot(str(src_dir))['result_file']
+    ht = client.post('/api/v1/hash/calculate', json={'snapshot_filename': host_snap})
+    assert _wait_for_hash(client, ht.get_json()['task_id'])['status'] == 'completed'
+
+    assert client.get(f'/api/v1/replicas/{h2}').get_json()['location_count'] == 1  # only host
+    audit = client.post('/api/v1/retire/analyze', json={'snapshot_filename': host_snap}).get_json()
+    assert audit['summary']['unique_files'] == 1
+    assert audit['summary']['redundant_files'] == 0
+
+
+def test_posix_literal_backslash_preserved_in_portable_paths(tmp_path):
+    if os.name == 'nt':
+        pytest.skip('Backslash is a path separator on Windows')
+    mount = tmp_path / 'posix_usb'
+    sub = mount / 'dir\\with\\backslash'
+    sub.mkdir(parents=True)
+    fp = sub / 'odd\\name.bin'
+    fp.write_bytes(b'x')
+
+    rel = media_mod.to_media_relative_path(str(mount), str(fp))
+    assert rel == '/dir\\with\\backslash/odd\\name.bin'
+    resolved = media_mod.from_media_relative_path(str(mount), rel)
+    assert os.path.realpath(resolved) == os.path.realpath(str(fp))
+

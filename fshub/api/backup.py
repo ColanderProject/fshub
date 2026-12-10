@@ -223,6 +223,23 @@ def _file_still_matches_snapshot(file_info):
     return st.st_size == expected_size and int(st.st_mtime) == int(expected_mtime)
 
 
+def _fsync_dir(dir_path):
+    """Best-effort directory fsync on POSIX so rename/mkdir entries survive sudden power loss."""
+    if os.name != 'posix' or not hasattr(os, 'O_DIRECTORY'):
+        return
+    fd = os.open(dir_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _is_media_anchor_path(path, snapshot_os):
+    """True when ``path`` refers to the reserved ``.fshub_media.json`` anchor file."""
+    sep = '\\' if snapshot_os == 'Windows' else '/'
+    return path.rstrip(sep).rsplit(sep, 1)[-1] == media_mod.MARKER_FILENAME
+
+
 def _resolve_explicit_paths(paths, snapshot_os):
     """Expand explicit file/directory paths on the local filesystem into file_info dicts."""
     selected = []
@@ -386,12 +403,25 @@ def _prepare_backup(data, backup_type):
 
     skipped_files = []
     meta = None
-    if snapshot_filename:
+
+    if explicit_paths is not None:
+        # Explicit paths always refer to live local filesystem paths; never let
+        # an incidental snapshot selection rebase or reject them.
+        snapshot_filename = ''
+        try:
+            files_to_backup = _resolve_explicit_paths(explicit_paths, snapshot_os)
+        except ValueError as e:
+            return None, ({'error': str(e)}, 400)
+        from ..utils import get_system_info
+        source_owner_name = get_system_info().get('device_name', local_device_id)
+    else:
         meta = index_db.get_snapshot_meta(snapshot_filename)
         if meta is None:
             return None, ({'error': f'Snapshot not loaded: {snapshot_filename}'}, 400)
         snapshot_os = get_snapshot_os(snapshot_filename)
-        if meta.get('media_id'):
+        is_portable_snap = bool(meta.get('media_id') and snapshot_os == 'Portable')
+
+        if is_portable_snap:
             source_media_mount = media_mod.resolve_media_mount_path(meta['media_id']) or ''
             if not source_media_mount:
                 return None, ({
@@ -412,45 +442,51 @@ def _prepare_backup(data, backup_type):
                         f"run backup on that device instead"
                     ),
                 }, 400)
-            source_owner_key = meta['device_id'] or local_device_id
-            source_owner_id = source_owner_key
-            source_owner_name = meta.get('device_name') or ''
-
-    if explicit_paths is not None:
-        try:
-            files_to_backup = _resolve_explicit_paths(explicit_paths, snapshot_os)
-        except ValueError as e:
-            return None, ({'error': str(e)}, 400)
-        if not source_owner_name:
-            from ..utils import get_system_info
-            source_owner_name = get_system_info().get('device_name', local_device_id)
-    elif skip_existing_replicas:
-        report = index_db.analyze_retirement(
-            snapshot_filename,
-            filter_in=filter_in,
-            filter_out=filter_out,
-            local_only=bool(data.get('local_only', True)),
-        )
-        files_to_backup = list(report['unique']) + list(report['unhashed'])
-        # Only skip a redundant file if the live file on disk still matches the
-        # audited snapshot's (size, mtime); modified files are backed up safely.
-        for candidate in report['redundant']:
-            if _file_still_matches_snapshot(candidate):
-                skipped_files.append(candidate)
+            if meta.get('media_id'):
+                source_owner_key = f"media:{meta['media_id']}"
+                source_owner_type = 'media'
+                source_owner_id = meta['media_id']
+                source_owner_name = meta.get('media_name') or meta['media_id']
             else:
-                files_to_backup.append(candidate)
-    else:
-        files_to_backup = get_filtered_files(snapshot_filename, filter_in, filter_out)
+                source_owner_key = meta['device_id'] or local_device_id
+                source_owner_id = source_owner_key
+                source_owner_name = meta.get('device_name') or ''
 
-    # Resolve portable source paths to local disk paths when backing up from a media snapshot.
-    if source_media_mount and snapshot_os == 'Portable':
-        resolved = []
-        for f in files_to_backup:
-            item = dict(f)
-            item['_snap_path'] = f['full_path']
-            item['full_path'] = media_mod.from_media_relative_path(source_media_mount, f['full_path'])
-            resolved.append(item)
-        files_to_backup = resolved
+        if skip_existing_replicas:
+            report = index_db.analyze_retirement(
+                snapshot_filename,
+                filter_in=filter_in,
+                filter_out=filter_out,
+                local_only=bool(data.get('local_only', True)),
+            )
+            files_to_backup = list(report['unique']) + list(report['unhashed'])
+            # Only skip a redundant file if the live file on disk still matches the
+            # audited snapshot's (size, mtime); modified files are backed up safely.
+            for candidate in report['redundant']:
+                disk_candidate = dict(candidate)
+                if source_media_mount:
+                    disk_candidate['full_path'] = media_mod.from_media_relative_path(
+                        source_media_mount, candidate['full_path'],
+                    )
+                if _file_still_matches_snapshot(disk_candidate):
+                    skipped_files.append(candidate)
+                else:
+                    files_to_backup.append(candidate)
+        else:
+            files_to_backup = get_filtered_files(snapshot_filename, filter_in, filter_out)
+
+        # Resolve portable source paths to local disk paths and exclude the
+        # reserved .fshub_media.json anchor so transfers never clobber target identity.
+        if source_media_mount:
+            resolved = []
+            for f in files_to_backup:
+                if _is_media_anchor_path(f['full_path'], snapshot_os):
+                    continue
+                item = dict(f)
+                item['_snap_path'] = f['full_path']
+                item['full_path'] = media_mod.from_media_relative_path(source_media_mount, f['full_path'])
+                resolved.append(item)
+            files_to_backup = resolved
 
     if not files_to_backup:
         msg = ('All selected files already exist on other devices/backups'
@@ -793,6 +829,10 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
                 ensure_within(target_path, dest_dir, what='destination')
                 os.makedirs(dest_dir, exist_ok=True)
                 ensure_within(target_path, dest_full_path, what='destination')
+                if target_media_mount and dest_rel_path == '/' + media_mod.MARKER_FILENAME:
+                    raise UnsafePathError(
+                        f'Refusing to overwrite reserved media anchor: {dest_full_path}'
+                    )
                 if os.path.islink(dest_full_path):
                     raise UnsafePathError(f'Destination is a symlink: {dest_full_path}')
                 if os.path.exists(dest_full_path) and os.path.samefile(source_path, dest_full_path):
@@ -802,38 +842,42 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
                 src_mtime = int(st_before.st_mtime)
 
                 # Single-pass read: stream source once while computing SHA-256
-                # and writing into a sibling temp file, then fsync & replace.
+                # and writing into a sibling temp file.
                 with tempfile.NamedTemporaryFile(
                         mode='wb', dir=dest_dir, prefix='.fshub_tmp_', delete=False) as dst:
                     tmp_dest = dst.name
                     file_hash = _copy_and_hash(source_path, dst)
                     dst.flush()
                     if mode == 'move':
-                        try:
-                            os.fsync(dst.fileno())
-                        except OSError:
-                            pass
+                        # Never swallow fsync errors in move mode: source deletion
+                        # requires durable destination data.
+                        os.fsync(dst.fileno())
+
+                # Verify source did not change mid-copy BEFORE replacing any
+                # existing backup or persisting hashes.
+                st_after = os.stat(source_path, follow_symlinks=False)
+                if (
+                    st_after.st_ino != st_before.st_ino
+                    or st_after.st_dev != st_before.st_dev
+                    or st_after.st_size != st_before.st_size
+                    or st_after.st_mtime_ns != st_before.st_mtime_ns
+                ):
+                    raise OSError(
+                        f'Source file changed during transfer; kept source intact: {source_path}'
+                    )
+
                 try:
                     shutil.copystat(source_path, tmp_dest)
                 except OSError:
                     pass
                 os.replace(tmp_dest, dest_full_path)
                 tmp_dest = None
+                if mode == 'move':
+                    _fsync_dir(dest_dir)
 
                 st_dest = os.stat(dest_full_path)
                 size = st_dest.st_size
                 dest_mtime = int(st_dest.st_mtime)
-
-                # Guard against source file changing mid-copy before we ever unlink it.
-                if mode == 'move':
-                    st_after = os.stat(source_path, follow_symlinks=False)
-                    if (
-                        st_after.st_size != st_before.st_size
-                        or st_after.st_mtime_ns != st_before.st_mtime_ns
-                    ):
-                        raise OSError(
-                            f'Source file changed during transfer; kept source intact: {source_path}'
-                        )
             except (OSError, UnsafePathError) as e:
                 if tmp_dest:
                     try:
@@ -844,7 +888,8 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
                         dest_rel_path=dest_rel_path)
                 continue
 
-            # Persist computed hash & destination replica BEFORE removing source.
+            # Persist computed hash, backup log, and destination replica BEFORE
+            # ever unlinking the source file.
             now_ts = int(time.time())
             try:
                 if source_owner_key and mode == 'copy':
@@ -881,6 +926,14 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
                         'related_owner_key': source_owner_key,
                         'related_path': source_logical_path,
                     }])
+                if mode == 'move':
+                    # Persist destination backup log entry before deleting source
+                    # (especially critical for non-media target_path moves).
+                    log.record(
+                        source_logical_path, dest_full_path, size,
+                        'backup', 'success', file_hash=file_hash,
+                        dest_rel_path=dest_rel_path,
+                    )
             except Exception as meta_err:  # noqa: BLE001
                 if mode == 'move':
                     # Never delete source if replica accounting failed to persist.
@@ -889,11 +942,9 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
                             file_hash=file_hash, dest_rel_path=dest_rel_path)
                     continue
 
-            source_removed = False
             if mode == 'move':
                 try:
                     os.unlink(source_path)
-                    source_removed = True
                 except OSError as rm_err:
                     _record(task_id, log, source_logical_path, dest_full_path, size,
                             error=f'Copied to destination, but failed to remove source: {rm_err}',
@@ -921,9 +972,19 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
                     except Exception:  # noqa: BLE001
                         pass
 
-            _record(task_id, log, source_logical_path, dest_full_path, size,
-                    file_hash=file_hash, dest_rel_path=dest_rel_path,
-                    source_removed=source_removed)
+                with backup_lock:
+                    task = backup_tasks.get(task_id)
+                    if task is not None:
+                        task['completed_files'] += 1
+                        task['removed_source_files'] = task.get('removed_source_files', 0) + 1
+                        task['bytes_transferred'] = task.get('bytes_transferred', 0) + (size or 0)
+                        done = task['completed_files'] + task['failed_files']
+                        task['progress'] = int(done / task['total_files'] * 100) if task['total_files'] else 100
+                        task['current_file'] = source_logical_path
+            else:
+                _record(task_id, log, source_logical_path, dest_full_path, size,
+                        file_hash=file_hash, dest_rel_path=dest_rel_path,
+                        source_removed=False)
 
         _finish_task(task_id)
 

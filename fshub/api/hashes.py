@@ -173,7 +173,8 @@ def _validate_request(data):
     if meta is None:
         return f'Snapshot not loaded: {snapshot_filename}', 400
 
-    if meta.get('media_id'):
+    is_portable = bool(meta.get('media_id') and meta.get('os_name') == 'Portable')
+    if is_portable:
         mount_root = media_mod.resolve_media_mount_path(meta['media_id'])
         if not mount_root:
             return (

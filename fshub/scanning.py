@@ -626,6 +626,23 @@ def run_scan_to_snapshot(scan_path, use_index=False, counters=None,
     counters = counters if counters is not None else {}
     start_time = datetime.now()
 
+    is_portable_media = False
+    if media_id:
+        reg_media = media_mod.get_media_by_id(media_id)
+        is_portable_media = bool(reg_media is None or reg_media.get('portable', True))
+        if not media_name and reg_media:
+            media_name = reg_media.get('name', '')
+        if is_portable_media:
+            resolved_mount = media_mod.resolve_media_mount_path(media_id)
+            if resolved_mount:
+                norm_scan = os.path.normcase(os.path.realpath(scan_path)).rstrip(os.sep) or os.sep
+                norm_mount = os.path.normcase(os.path.realpath(resolved_mount)).rstrip(os.sep) or os.sep
+                if norm_scan != norm_mount:
+                    raise ValueError(
+                        f"Portable media '{media_name or media_id}' must be scanned from "
+                        f"its mount root ({resolved_mount}), not {scan_path}"
+                    )
+
     effective_skips = list(skip_prefixes or [])
     if skip_portable_mounts and not media_id:
         for auto_skip in _default_host_skip_paths(scan_path):
@@ -687,13 +704,6 @@ def run_scan_to_snapshot(scan_path, use_index=False, counters=None,
 
         if scan_result:
             system_info = get_system_info()
-            is_portable_media = False
-            if media_id:
-                reg_media = media_mod.get_media_by_id(media_id)
-                is_portable_media = bool(reg_media is None or reg_media.get('portable', True))
-                if not media_name and reg_media:
-                    media_name = reg_media.get('name', '')
-
             if is_portable_media:
                 scan_result = _rewrite_records_for_portable_media(scan_result, scan_path)
 
