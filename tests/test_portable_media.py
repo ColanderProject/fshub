@@ -637,3 +637,122 @@ def test_append_ledger_imports_remote_events_before_advancing_watermark(config):
     assert index_db.query_hash_replicas('b' * 64)['location_count'] == 1
 
 
+
+
+def _register_usb(client, tmp_path, name):
+    usb = tmp_path / name
+    usb.mkdir()
+    media_id = client.post('/api/v1/media/register', json={
+        'name': name, 'mount_path': str(usb), 'write_marker': True,
+    }).get_json()['media']['media_id']
+    return usb, media_id
+
+
+def test_batched_move_persists_metadata_per_batch_and_removes_all_sources(
+        client, tmp_path, monkeypatch):
+    """Move metadata is persisted per batch (not per file) and every source is removed."""
+    import fshub.api.backup as backup_module
+
+    src_dir = tmp_path / 'batch_src'
+    src_dir.mkdir()
+    payloads = {f'f{i}.bin': f'payload-{i}'.encode() * 100 for i in range(5)}
+    for name, data in payloads.items():
+        (src_dir / name).write_bytes(data)
+    usb, media_id = _register_usb(client, tmp_path, 'BatchUSB')
+
+    monkeypatch.setattr(backup_module, 'METADATA_BATCH_FILES', 2)
+    # Only the size threshold may split batches, so the assertion below is deterministic.
+    monkeypatch.setattr(backup_module, 'METADATA_BATCH_SECONDS', 3600)
+    ledger_calls = []
+    real_append = index_db.append_ledger_events
+
+    def spy_append(owner_key, events):
+        ledger_calls.append([e['action'] for e in events])
+        return real_append(owner_key, events)
+
+    monkeypatch.setattr(index_db, 'append_ledger_events', spy_append)
+
+    resp = client.post('/api/v1/transfer', json={
+        'paths': [str(src_dir)], 'target_media_id': media_id, 'mode': 'move',
+    })
+    assert resp.status_code == 200
+    st = _wait_for_backup(client, resp.get_json()['task_id'])
+    assert st['status'] == 'completed'
+    assert st['completed_files'] == 5
+    assert st['removed_source_files'] == 5
+    assert not any(src_dir.iterdir())
+
+    # 5 files in batches of 2 -> 3 'add' appends + 3 'remove' appends (not 5 + 5).
+    assert sorted(ledger_calls) == sorted([['add', 'add'], ['add', 'add'], ['add'],
+                                           ['remove', 'remove'], ['remove', 'remove'], ['remove']])
+    for data in payloads.values():
+        rep = index_db.query_hash_replicas(hashlib.sha256(data).hexdigest())
+        assert rep['location_count'] == 1
+        assert rep['ledger_copies'][0]['media_id'] == media_id
+
+
+def test_batched_move_keeps_whole_batch_when_metadata_fails(client, tmp_path, monkeypatch):
+    """If a batch's replica metadata cannot be persisted, none of its sources are deleted."""
+    src_dir = tmp_path / 'meta_fail_src'
+    src_dir.mkdir()
+    for i in range(3):
+        (src_dir / f'k{i}.bin').write_bytes(b'keep' * (i + 1))
+    _usb, media_id = _register_usb(client, tmp_path, 'MetaFailUSB')
+
+    def failing_append(_owner_key, _events):
+        raise OSError('simulated ledger write failure')
+
+    monkeypatch.setattr(index_db, 'append_ledger_events', failing_append)
+
+    resp = client.post('/api/v1/transfer', json={
+        'paths': [str(src_dir)], 'target_media_id': media_id, 'mode': 'move',
+    })
+    assert resp.status_code == 200
+    st = _wait_for_backup(client, resp.get_json()['task_id'])
+    assert st['status'] == 'completed_with_errors'
+    assert st['failed_files'] == 3
+    assert st['removed_source_files'] == 0
+    assert sorted(p.name for p in src_dir.iterdir()) == ['k0.bin', 'k1.bin', 'k2.bin']
+
+
+def test_batched_move_keeps_source_when_destination_replaced_before_unlink(
+        client, tmp_path, monkeypatch):
+    """A destination overwritten between copy and batch flush must not cost the source."""
+    import fshub.api.backup as backup_module
+
+    # Keep both files in one batch regardless of runner speed.
+    monkeypatch.setattr(backup_module, 'METADATA_BATCH_SECONDS', 3600)
+    src_dir = tmp_path / 'dest_race_src'
+    src_dir.mkdir()
+    (src_dir / 'a.bin').write_bytes(b'A' * 64)
+    (src_dir / 'b.bin').write_bytes(b'B' * 64)
+    usb, media_id = _register_usb(client, tmp_path, 'RaceUSB')
+
+    real_append = index_db.append_ledger_events
+    replaced = []
+
+    def append_then_clobber(owner_key, events):
+        result = real_append(owner_key, events)
+        if not replaced:
+            victim = next(e for e in events if e['action'] == 'add' and e['path'].endswith('/a.bin'))
+            dest = os.path.join(str(usb), *victim['path'].strip('/').split('/'))
+            other = dest + '.other'
+            with open(other, 'wb') as f:
+                f.write(b'someone else')
+            os.replace(other, dest)
+            replaced.append(dest)
+        return result
+
+    monkeypatch.setattr(index_db, 'append_ledger_events', append_then_clobber)
+
+    resp = client.post('/api/v1/transfer', json={
+        'paths': [str(src_dir)], 'target_media_id': media_id, 'mode': 'move',
+    })
+    assert resp.status_code == 200
+    st = _wait_for_backup(client, resp.get_json()['task_id'])
+    assert replaced
+    assert st['status'] == 'completed_with_errors'
+    assert st['failed_files'] == 1
+    assert st['removed_source_files'] == 1
+    assert (src_dir / 'a.bin').read_bytes() == b'A' * 64
+    assert not (src_dir / 'b.bin').exists()

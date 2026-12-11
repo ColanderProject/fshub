@@ -837,6 +837,202 @@ def perform_zip_backup(task_id, files_to_backup, target_path, compress_level,
             pass
 
 
+# Persisting hash records and ledger events one file at a time cost roughly a
+# dozen SQLite connections and several commits per file, which dominated
+# small-file transfers. Metadata is therefore buffered and persisted per batch.
+# In move mode, a batch's sources are only unlinked after that batch's metadata
+# has been persisted, so the "metadata before source removal" ordering holds.
+METADATA_BATCH_FILES = 256
+METADATA_BATCH_SECONDS = 2.0
+
+
+def _same_file_state(a, b):
+    return (
+        a.st_ino == b.st_ino
+        and a.st_dev == b.st_dev
+        and a.st_size == b.st_size
+        and a.st_mtime_ns == b.st_mtime_ns
+    )
+
+
+class _TransferBatch:
+    """Buffer per-file replica metadata of a folder transfer and persist it in batches."""
+
+    def __init__(self, task_id, log, mode, run_id, target_owner):
+        self.task_id = task_id
+        self.log = log
+        self.mode = mode
+        self.run_id = run_id
+        self.target_owner = target_owner
+        self._pending = []
+        self._last_flush = time.monotonic()
+
+    def add(self, item):
+        self._pending.append(item)
+        if (len(self._pending) >= METADATA_BATCH_FILES
+                or time.monotonic() - self._last_flush >= METADATA_BATCH_SECONDS):
+            self.flush()
+
+    def flush(self):
+        items, self._pending = self._pending, []
+        self._last_flush = time.monotonic()
+        if not items:
+            return
+        try:
+            self._persist_metadata(items)
+        except Exception as meta_err:  # noqa: BLE001
+            if self.mode == 'move':
+                # Never delete sources if replica accounting failed to persist.
+                for it in items:
+                    _record(self.task_id, self.log, it['source_logical_path'],
+                            it['dest_full_path'], it['size'],
+                            error=f'Failed to persist replica metadata (source kept): {meta_err}',
+                            file_hash=it['file_hash'], dest_rel_path=it['dest_rel_path'])
+            # Copy mode: metadata is a best-effort cache; files were already recorded.
+            return
+        if self.mode == 'move':
+            self._remove_sources(items)
+
+    def _persist_metadata(self, items):
+        target_owner_key = self.target_owner['owner_key'] if self.target_owner else ''
+        hashes_by_owner = {}
+        add_events = []
+        for it in items:
+            src_owner_key = it['source_owner']['owner_key']
+            if self.mode == 'copy' and src_owner_key:
+                hashes_by_owner.setdefault(src_owner_key, []).append({
+                    'full_path': it['source_logical_path'],
+                    'size': it['size'],
+                    'mtime': it['src_mtime'],
+                    'algorithm': 'sha256',
+                    'full_hash': it['file_hash'],
+                    'hashed_at': it['copied_at'],
+                })
+            if target_owner_key and it['dest_rel_path']:
+                hashes_by_owner.setdefault(target_owner_key, []).append({
+                    'full_path': it['dest_rel_path'],
+                    'size': it['size'],
+                    'mtime': it['dest_mtime'],
+                    'algorithm': 'sha256',
+                    'full_hash': it['file_hash'],
+                    'hashed_at': it['copied_at'],
+                })
+                add_events.append({
+                    'timestamp': it['copied_at'],
+                    'action': 'add',
+                    'owner_key': target_owner_key,
+                    'owner_type': 'media',
+                    'owner_id': self.target_owner['owner_id'],
+                    'owner_name': self.target_owner['owner_name'],
+                    'path': it['dest_rel_path'],
+                    'size': it['size'],
+                    'mtime': it['dest_mtime'],
+                    'file_hash': it['file_hash'],
+                    'algorithm': 'sha256',
+                    'run_id': self.run_id,
+                    'related_owner_key': src_owner_key,
+                    'related_path': it['source_logical_path'],
+                })
+
+        for owner_key, entries in hashes_by_owner.items():
+            index_db.append_hash_records(owner_key, entries)
+        if add_events:
+            index_db.append_ledger_events(target_owner_key, add_events)
+
+        if self.mode == 'move':
+            # Persist destination backup log entries before deleting sources
+            # (especially critical for non-media target_path moves).
+            for it in items:
+                self.log.record(
+                    it['source_logical_path'], it['dest_full_path'], it['size'],
+                    'backup', 'success', file_hash=it['file_hash'],
+                    dest_rel_path=it['dest_rel_path'],
+                )
+
+    def _remove_sources(self, items):
+        target_owner_key = self.target_owner['owner_key'] if self.target_owner else ''
+        removed = []
+        for it in items:
+            try:
+                # Batching widens the window between writing the destination and
+                # unlinking the source, so re-check both right before unlinking.
+                if not _same_file_state(
+                        os.stat(it['source_path'], follow_symlinks=False), it['src_stat']):
+                    raise OSError(
+                        f"Source file changed before removal; kept source intact: {it['source_path']}"
+                    )
+                if not _same_file_state(
+                        os.stat(it['dest_full_path'], follow_symlinks=False), it['dest_stat']):
+                    raise OSError(
+                        f"Destination changed before source removal; kept source intact: "
+                        f"{it['dest_full_path']}"
+                    )
+                os.unlink(it['source_path'])
+            except OSError as rm_err:
+                _record(self.task_id, self.log, it['source_logical_path'], it['dest_full_path'],
+                        it['size'],
+                        error=f'Copied to destination, but failed to remove source: {rm_err}',
+                        file_hash=it['file_hash'], dest_rel_path=it['dest_rel_path'])
+                continue
+            removed.append((it, int(time.time())))
+
+        completed = []
+        by_owner = {}
+        for it, removed_at in removed:
+            owner_key = it['source_owner']['owner_key']
+            if owner_key:
+                by_owner.setdefault(owner_key, []).append((it, removed_at))
+            else:
+                completed.append(it)
+
+        for owner_key, group in by_owner.items():
+            events = []
+            for it, removed_at in group:
+                owner = it['source_owner']
+                events.append({
+                    'timestamp': removed_at,
+                    'action': 'remove',
+                    'owner_key': owner_key,
+                    'owner_type': owner['owner_type'],
+                    'owner_id': owner['owner_id'],
+                    'owner_name': owner['owner_name'],
+                    'path': it['source_logical_path'],
+                    'size': it['size'],
+                    'mtime': it['src_mtime'],
+                    'file_hash': it['file_hash'],
+                    'algorithm': 'sha256',
+                    'run_id': self.run_id,
+                    'related_owner_key': target_owner_key,
+                    'related_path': it['dest_rel_path'] or it['dest_full_path'],
+                })
+            try:
+                index_db.append_ledger_events(owner_key, events)
+            except Exception as ledger_err:  # noqa: BLE001
+                for it, _removed_at in group:
+                    _record(self.task_id, self.log, it['source_logical_path'],
+                            it['dest_full_path'], it['size'],
+                            error=(
+                                'Source moved and deleted, but failed to record removal '
+                                f'ledger (rescan source): {ledger_err}'
+                            ),
+                            file_hash=it['file_hash'], dest_rel_path=it['dest_rel_path'])
+                continue
+            completed.extend(it for it, _removed_at in group)
+
+        if not completed:
+            return
+        with backup_lock:
+            task = backup_tasks.get(self.task_id)
+            if task is not None:
+                for it in completed:
+                    task['completed_files'] += 1
+                    task['removed_source_files'] = task.get('removed_source_files', 0) + 1
+                    task['bytes_transferred'] = task.get('bytes_transferred', 0) + (it['size'] or 0)
+                done = task['completed_files'] + task['failed_files']
+                task['progress'] = int(done / task['total_files'] * 100) if task['total_files'] else 100
+                task['current_file'] = completed[-1]['source_logical_path']
+
+
 def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_os,
                           mode='copy', run_id='', source_owner=None, target_media=None):
     source_owner = source_owner or {}
@@ -850,6 +1046,15 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
     target_media_mount = (target_media or {}).get('mount_path', '')
     target_owner_key = f'media:{target_media_id}' if target_media_id else ''
 
+    batch = _TransferBatch(
+        task_id, log, mode, run_id,
+        {
+            'owner_key': target_owner_key,
+            'owner_id': target_media_id,
+            'owner_name': target_media_name,
+        } if target_owner_key else None,
+    )
+
     try:
         if not _begin_task(task_id):
             _update_task(task_id, status='cancelled')
@@ -859,6 +1064,8 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
 
         for file_info in files_to_backup:
             if _task_status(task_id) == 'stopped':
+                # Finalize files that were already copied before honoring the stop.
+                batch.flush()
                 _update_task(task_id, status='cancelled')
                 return
 
@@ -939,7 +1146,7 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
                 if mode == 'move':
                     _fsync_dir(dest_dir)
 
-                st_dest = os.stat(dest_full_path)
+                st_dest = os.stat(dest_full_path, follow_symlinks=False)
                 size = st_dest.st_size
                 dest_mtime = int(st_dest.st_mtime)
             except (OSError, UnsafePathError) as e:
@@ -952,124 +1159,48 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
                         dest_rel_path=dest_rel_path)
                 continue
 
-            # Persist computed hash, backup log, and destination replica BEFORE
-            # ever unlinking the source file.
-            now_ts = int(time.time())
-            try:
-                if item_owner_key and mode == 'copy':
-                    index_db.append_hash_records(item_owner_key, [{
-                        'full_path': source_logical_path,
-                        'size': size,
-                        'mtime': src_mtime,
-                        'algorithm': 'sha256',
-                        'full_hash': file_hash,
-                        'hashed_at': now_ts,
-                    }])
-                if target_owner_key and dest_rel_path:
-                    index_db.append_hash_records(target_owner_key, [{
-                        'full_path': dest_rel_path,
-                        'size': size,
-                        'mtime': dest_mtime,
-                        'algorithm': 'sha256',
-                        'full_hash': file_hash,
-                        'hashed_at': now_ts,
-                    }])
-                    index_db.append_ledger_events(target_owner_key, [{
-                        'timestamp': now_ts,
-                        'action': 'add',
-                        'owner_key': target_owner_key,
-                        'owner_type': 'media',
-                        'owner_id': target_media_id,
-                        'owner_name': target_media_name,
-                        'path': dest_rel_path,
-                        'size': size,
-                        'mtime': dest_mtime,
-                        'file_hash': file_hash,
-                        'algorithm': 'sha256',
-                        'run_id': run_id,
-                        'related_owner_key': item_owner_key,
-                        'related_path': source_logical_path,
-                    }])
-                if mode == 'move':
-                    # Persist destination backup log entry before deleting source
-                    # (especially critical for non-media target_path moves).
-                    log.record(
-                        source_logical_path, dest_full_path, size,
-                        'backup', 'success', file_hash=file_hash,
-                        dest_rel_path=dest_rel_path,
-                    )
-            except Exception as meta_err:  # noqa: BLE001
-                if mode == 'move':
-                    # Never delete source if replica accounting failed to persist.
-                    _record(task_id, log, source_logical_path, dest_full_path, size,
-                            error=f'Failed to persist replica metadata (source kept): {meta_err}',
-                            file_hash=file_hash, dest_rel_path=dest_rel_path)
-                    continue
-
-            if mode == 'move':
-                try:
-                    # Re-check source identity right before unlinking.
-                    st_pre_unlink = os.stat(source_path, follow_symlinks=False)
-                    if (
-                        st_pre_unlink.st_ino != st_before.st_ino
-                        or st_pre_unlink.st_dev != st_before.st_dev
-                        or st_pre_unlink.st_size != st_before.st_size
-                        or st_pre_unlink.st_mtime_ns != st_before.st_mtime_ns
-                    ):
-                        raise OSError(
-                            f'Source file changed before removal; kept source intact: {source_path}'
-                        )
-                    os.unlink(source_path)
-                except OSError as rm_err:
-                    _record(task_id, log, source_logical_path, dest_full_path, size,
-                            error=f'Copied to destination, but failed to remove source: {rm_err}',
-                            file_hash=file_hash, dest_rel_path=dest_rel_path)
-                    continue
-
-                if item_owner_key:
-                    try:
-                        index_db.append_ledger_events(item_owner_key, [{
-                            'timestamp': int(time.time()),
-                            'action': 'remove',
-                            'owner_key': item_owner_key,
-                            'owner_type': item_owner_type,
-                            'owner_id': item_owner_id,
-                            'owner_name': item_owner_name,
-                            'path': source_logical_path,
-                            'size': size,
-                            'mtime': src_mtime,
-                            'file_hash': file_hash,
-                            'algorithm': 'sha256',
-                            'run_id': run_id,
-                            'related_owner_key': target_owner_key,
-                            'related_path': dest_rel_path or dest_full_path,
-                        }])
-                    except Exception as ledger_err:  # noqa: BLE001
-                        _record(task_id, log, source_logical_path, dest_full_path, size,
-                                error=f'Source moved and deleted, but failed to record removal ledger (rescan source): {ledger_err}',
-                                file_hash=file_hash, dest_rel_path=dest_rel_path)
-                        continue
-
-                with backup_lock:
-                    task = backup_tasks.get(task_id)
-                    if task is not None:
-                        task['completed_files'] += 1
-                        task['removed_source_files'] = task.get('removed_source_files', 0) + 1
-                        task['bytes_transferred'] = task.get('bytes_transferred', 0) + (size or 0)
-                        done = task['completed_files'] + task['failed_files']
-                        task['progress'] = int(done / task['total_files'] * 100) if task['total_files'] else 100
-                        task['current_file'] = source_logical_path
-            else:
+            if mode == 'copy':
                 _record(task_id, log, source_logical_path, dest_full_path, size,
                         file_hash=file_hash, dest_rel_path=dest_rel_path,
                         source_removed=False)
+            else:
+                _update_task(task_id, current_file=source_logical_path)
 
+            # Hash records, ledger events and (move mode) the success log entry
+            # plus source removal are persisted per batch by _TransferBatch.
+            batch.add({
+                'source_path': source_path,
+                'source_logical_path': source_logical_path,
+                'source_owner': {
+                    'owner_key': item_owner_key,
+                    'owner_type': item_owner_type,
+                    'owner_id': item_owner_id,
+                    'owner_name': item_owner_name,
+                },
+                'dest_full_path': dest_full_path,
+                'dest_rel_path': dest_rel_path,
+                'size': size,
+                'src_mtime': src_mtime,
+                'dest_mtime': dest_mtime,
+                'src_stat': st_before,
+                'dest_stat': st_dest,
+                'file_hash': file_hash,
+                'copied_at': int(time.time()),
+            })
+
+        batch.flush()
         _finish_task(task_id)
 
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         _update_task(task_id, status='error', error=str(e))
     finally:
+        try:
+            # No-op unless an unexpected error interrupted the loop: finalize
+            # files whose copy already completed and verified.
+            batch.flush()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
         log.close()
         try:
             index_db.sync_backups_from_disk()
