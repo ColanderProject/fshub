@@ -9,7 +9,7 @@ import uuid
 
 from flask import Blueprint, jsonify, request
 
-from .. import index_db
+from .. import index_db, media as media_mod
 from ..utils import get_machine_id
 from . import json_body, validate_group_filters
 from .explorer import get_filtered_files
@@ -173,12 +173,21 @@ def _validate_request(data):
     if meta is None:
         return f'Snapshot not loaded: {snapshot_filename}', 400
 
-    local_device_id = get_machine_id()
-    if meta['device_id'] and meta['device_id'] != local_device_id:
-        return (
-            f"Snapshot belongs to another device ({meta['device_name']}); "
-            f"run hashing on that device instead"
-        ), 400
+    is_portable = bool(meta.get('media_id') and meta.get('os_name') == 'Portable')
+    if is_portable:
+        mount_root = media_mod.resolve_media_mount_path(meta['media_id'])
+        if not mount_root:
+            return (
+                f"Portable media '{meta.get('media_name') or meta['media_id']}' "
+                f"is not currently mounted on this machine"
+            ), 400
+    else:
+        local_device_id = get_machine_id()
+        if meta['device_id'] and meta['device_id'] != local_device_id:
+            return (
+                f"Snapshot belongs to another device ({meta['device_name']}); "
+                f"run hashing on that device instead"
+            ), 400
 
     return None
 
@@ -284,10 +293,25 @@ def _execute_persistent_hash(task_id, stop_event, data, only_size_collisions=Fal
     meta = index_db.get_snapshot_meta(snapshot_filename)
     if meta is None:
         raise ValueError(f'Snapshot not loaded: {snapshot_filename}')
-    device_id = meta['device_id']
+
+    owner_key = meta.get('owner_key') or index_db.owner_key_for_snapshot(
+        meta['device_id'], meta.get('media_id', ''),
+    )
+    media_mount_root = None
+    if meta.get('media_id') and meta.get('os_name') == 'Portable':
+        media_mount_root = media_mod.resolve_media_mount_path(meta['media_id'])
+        if not media_mount_root:
+            raise ValueError(
+                f"Portable media '{meta.get('media_name') or meta['media_id']}' is offline"
+            )
+
+    def _disk_path(snap_path):
+        if media_mount_root is not None:
+            return media_mod.from_media_relative_path(media_mount_root, snap_path)
+        return snap_path
 
     files, skipped_cloud = _select_candidates(data, only_size_collisions=only_size_collisions)
-    cached_map = index_db.lookup_cached_hashes(device_id, algorithm=algorithm)
+    cached_map = index_db.lookup_cached_hashes(owner_key, algorithm=algorithm)
 
     reused_results = []
     to_hash = []
@@ -306,6 +330,8 @@ def _execute_persistent_hash(task_id, stop_event, data, only_size_collisions=Fal
                 'cached': True,
             })
         else:
+            f = dict(f)
+            f['_disk_path'] = _disk_path(fp)
             to_hash.append(f)
 
     # Optional quick-hash pre-filter for duplicate mode on large files
@@ -327,7 +353,7 @@ def _execute_persistent_hash(task_id, stop_event, data, only_size_collisions=Fal
             for f in grp:
                 if stop_event.is_set():
                     break
-                qh, err = calculate_quick_hash(f['full_path'], sz)
+                qh, err = calculate_quick_hash(f['_disk_path'], sz)
                 if err or qh is None:
                     filtered_to_hash.append(f)
                 else:
@@ -355,7 +381,7 @@ def _execute_persistent_hash(task_id, stop_event, data, only_size_collisions=Fal
     if not only_size_collisions and total_files == 0 and skipped_cloud == 0:
         raise ValueError('No files to process with the given filters')
 
-    meta_by_path = {f['full_path']: f for f in to_hash}
+    meta_by_disk_path = {f['_disk_path']: f for f in to_hash}
     pending_persist = []
     persist_lock = threading.Lock()
     state_counter = {
@@ -370,13 +396,15 @@ def _execute_persistent_hash(task_id, stop_event, data, only_size_collisions=Fal
                 return
             batch = list(pending_persist)
             pending_persist.clear()
-        index_db.append_hash_records(device_id, batch)
+        index_db.append_hash_records(owner_key, batch)
 
     def on_done(ok_item, err_item):
         state_counter['processed'] += 1
         if ok_item is not None:
-            fp = ok_item['file_path']
-            fmeta = meta_by_path.get(fp, {})
+            disk_fp = ok_item['file_path']
+            fmeta = meta_by_disk_path.get(disk_fp, {})
+            snap_fp = fmeta.get('full_path', disk_fp)
+            ok_item['file_path'] = snap_fp
             # Persist the real on-disk (size, mtime) verified around the hash read,
             # never attaching a newer file's digest to an older snapshot's mtime.
             sz = ok_item['size']
@@ -385,7 +413,7 @@ def _execute_persistent_hash(task_id, stop_event, data, only_size_collisions=Fal
             if sz is not None and mt is not None:
                 with persist_lock:
                     pending_persist.append({
-                        'full_path': fp,
+                        'full_path': snap_fp,
                         'size': sz,
                         'mtime': int(mt),
                         'algorithm': algorithm,
@@ -393,9 +421,13 @@ def _execute_persistent_hash(task_id, stop_event, data, only_size_collisions=Fal
                         'full_hash': ok_item['hash'],
                     })
                 flush_batch(force=False)
-            current = fp
+            current = snap_fp
         else:
             state_counter['failed'] += 1
+            if err_item:
+                disk_fp = err_item['file_path']
+                fmeta = meta_by_disk_path.get(disk_fp, {})
+                err_item['file_path'] = fmeta.get('full_path', disk_fp)
             current = err_item['file_path'] if err_item else None
 
         pct = int(state_counter['processed'] * 100 / total_files) if total_files else 100
@@ -409,7 +441,7 @@ def _execute_persistent_hash(task_id, stop_event, data, only_size_collisions=Fal
         )
 
     new_results, errors = _hash_files(
-        [f['full_path'] for f in to_hash],
+        [f['_disk_path'] for f in to_hash],
         algorithm,
         stop_event=stop_event,
         on_done=on_done,

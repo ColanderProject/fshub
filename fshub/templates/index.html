@@ -562,9 +562,26 @@
                     </div>
                     <div class="col-md-6">
                         <div class="card card-body">
-                            <h6>Backup to Folder</h6>
-                            <input type="text" class="form-control form-control-sm mb-2" id="backup-folder-path" placeholder="D:\Backups\LaptopMirror">
-                            <button class="btn btn-sm btn-primary mt-auto" id="dry-run-folder">Preview Folder Backup</button>
+                            <h6>Backup / Offload to Folder or Portable Media</h6>
+                            <label class="form-label small mb-1">Target Portable Media (optional — auto-resolves mount path):</label>
+                            <select class="form-select form-select-sm mb-2" id="backup-target-media-select">
+                                <option value="">(Use local path below)</option>
+                            </select>
+                            <input type="text" class="form-control form-control-sm mb-2" id="backup-folder-path" placeholder="Absolute path (or subpath on selected media, e.g. archive/models)">
+                            <div class="row g-2 mb-2 align-items-center">
+                                <div class="col-6">
+                                    <label class="form-label small mb-0">Transfer Mode:</label>
+                                    <select class="form-select form-select-sm" id="backup-folder-mode">
+                                        <option value="copy" selected>Copy (keep source files)</option>
+                                        <option value="move">Move / Offload (hash + write + fsync + delete source)</option>
+                                    </select>
+                                </div>
+                                <div class="col-6">
+                                    <label class="form-label small mb-0">Or explicit local paths (optional, one per line):</label>
+                                    <textarea class="form-control form-control-sm" id="backup-explicit-paths" rows="2" placeholder="/home/me/models/Qwen3.5-9B"></textarea>
+                                </div>
+                            </div>
+                            <button class="btn btn-sm btn-primary mt-auto" id="dry-run-folder">Preview Folder Transfer</button>
                         </div>
                     </div>
                 </div>
@@ -709,10 +726,23 @@
                     </div>
 
                     <div class="col-md-6">
-                        <h5>Storage Media (External Disks / USB / NAS)</h5>
+                        <div class="d-flex justify-content-between align-items-center mb-2">
+                            <h5 class="mb-0">Portable &amp; Storage Media</h5>
+                            <button class="btn btn-sm btn-outline-secondary" id="media-refresh-btn" type="button">Detect Mounted</button>
+                        </div>
+                        <div class="mb-3">
+                            <div class="small text-muted mb-1">Currently mounted volumes on this machine (click Register to bind a cross-machine stable ID):</div>
+                            <div class="table-responsive">
+                                <table class="table table-sm align-middle">
+                                    <thead><tr><th>Mount</th><th>Label / FS</th><th>Size</th><th>Stable Fingerprint</th><th>Status</th></tr></thead>
+                                    <tbody id="detected-media-tbody"></tbody>
+                                </table>
+                            </div>
+                        </div>
                         <form id="add-media-form" class="row g-2 mb-3">
-                            <div class="col-md-5"><input type="text" class="form-control form-control-sm" id="media-name" placeholder="e.g. WD-Elements-4TB" required></div>
-                            <div class="col-md-3">
+                            <div class="col-md-4"><input type="text" class="form-control form-control-sm" id="media-name" placeholder="Name e.g. 4TB-Backup" required></div>
+                            <div class="col-md-4"><input type="text" class="form-control form-control-sm" id="media-mount-path" placeholder="Mount path (optional)"></div>
+                            <div class="col-md-4">
                                 <select class="form-select form-select-sm" id="media-type">
                                     <option value="External HDD">External HDD</option>
                                     <option value="USB">USB</option>
@@ -721,11 +751,17 @@
                                     <option value="Cloud">Cloud</option>
                                 </select>
                             </div>
-                            <div class="col-md-2"><input type="number" class="form-control form-control-sm" id="media-size-gb" placeholder="GB" min="0"></div>
-                            <div class="col-md-2"><button type="submit" class="btn btn-sm btn-primary w-100">Add</button></div>
+                            <div class="col-md-3"><input type="number" class="form-control form-control-sm" id="media-size-gb" placeholder="GB (auto)" min="0"></div>
+                            <div class="col-md-6 d-flex align-items-center">
+                                <div class="form-check mb-0">
+                                    <input class="form-check-input" type="checkbox" id="media-write-marker" checked>
+                                    <label class="form-check-label small" for="media-write-marker">Write <code>.fshub_media.json</code> anchor</label>
+                                </div>
+                            </div>
+                            <div class="col-md-3"><button type="submit" class="btn btn-sm btn-primary w-100">Register</button></div>
                         </form>
-                        <table class="table table-sm">
-                            <thead><tr><th>Name</th><th>Type</th><th>Host</th><th>Size</th><th>Added</th></tr></thead>
+                        <table class="table table-sm align-middle">
+                            <thead><tr><th>Name</th><th>Type</th><th>Online / Mount</th><th>ID / Fingerprint</th><th>Size</th></tr></thead>
                             <tbody id="media-tbody"></tbody>
                         </table>
                     </div>
