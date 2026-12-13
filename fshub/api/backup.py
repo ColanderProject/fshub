@@ -342,6 +342,7 @@ def _resolve_explicit_paths(paths, snapshot_os, local_owner):
                 rel = media_mod.to_media_relative_path(raw_mp, real_file)
                 return {
                     'owner_key': f"media:{m['media_id']}",
+                    'hash_owner_key': f"media:{m['media_id']}",
                     'owner_type': 'media',
                     'owner_id': m['media_id'],
                     'owner_name': m.get('name') or m['media_id'],
@@ -491,6 +492,7 @@ def _prepare_backup(data, backup_type):
 
     local_device_id = get_machine_id()
     source_owner_key = local_device_id
+    source_hash_owner = local_device_id
     source_owner_type = 'device'
     source_owner_id = local_device_id
     source_owner_name = ''
@@ -514,6 +516,7 @@ def _prepare_backup(data, backup_type):
         source_owner_name = get_system_info().get('device_name', local_device_id)
         local_owner = {
             'owner_key': local_device_id,
+            'hash_owner_key': local_device_id,
             'owner_type': 'device',
             'owner_id': local_device_id,
             'owner_name': source_owner_name,
@@ -559,6 +562,9 @@ def _prepare_backup(data, backup_type):
                 source_owner_key = meta['device_id'] or local_device_id
                 source_owner_id = source_owner_key
                 source_owner_name = meta.get('device_name') or ''
+        # Absolute host paths (incl. media scanned before they had a portable
+        # binding) hash under the device; portable snapshots under the medium.
+        source_hash_owner = index_db.snapshot_hash_owner(meta)
 
         if skip_existing_replicas:
             report = index_db.analyze_retirement(
@@ -647,6 +653,7 @@ def _prepare_backup(data, backup_type):
         'mode': mode,
         'source_device_id': meta['device_id'] if meta else local_device_id,
         'source_owner_key': source_owner_key,
+        'source_hash_owner': source_hash_owner,
         'source_owner_type': source_owner_type,
         'source_owner_id': source_owner_id,
         'source_owner_name': source_owner_name,
@@ -668,6 +675,12 @@ def _prepare_backup(data, backup_type):
             'source_owner_key': source_owner_key,
             'target_media_id': target_info['target_media_id'],
             'target_media_name': target_info['target_media_name'],
+            # Location holding the destination paths: the medium, or this machine
+            # for a plain target_path. Used to match later moves of those files.
+            'target_owner_key': (
+                f"media:{target_info['target_media_id']}"
+                if target_info['target_media_id'] else local_device_id
+            ),
             'backup_type': backup_type,
             'target_path': target_info['raw_target_path'],
             'skip_existing_replicas': skip_existing_replicas,
@@ -797,6 +810,7 @@ def create_folder_backup():
             run_id,
             {
                 'owner_key': ctx['source_owner_key'],
+                'hash_owner_key': ctx['source_hash_owner'],
                 'owner_type': ctx['source_owner_type'],
                 'owner_id': ctx['source_owner_id'],
                 'owner_name': ctx['source_owner_name'],
@@ -1030,12 +1044,18 @@ class _TransferBatch:
 
     def _persist_metadata(self, items):
         target_owner_key = self.target_owner['owner_key'] if self.target_owner else ''
+        # Additions only count while the target's active snapshot is still the
+        # one they were made on top of (see index_db._LedgerView).
+        base_snapshot = (
+            index_db.get_active_snapshot_filename(target_owner_key) if target_owner_key else ''
+        )
         hashes_by_owner = {}
         add_events = []
         for it in items:
             src_owner_key = it['source_owner']['owner_key']
-            if self.mode == 'copy' and src_owner_key:
-                hashes_by_owner.setdefault(src_owner_key, []).append({
+            src_hash_owner = it['source_owner'].get('hash_owner_key') or src_owner_key
+            if self.mode == 'copy' and src_hash_owner:
+                hashes_by_owner.setdefault(src_hash_owner, []).append({
                     'full_path': it['source_logical_path'],
                     'size': it['size'],
                     'mtime': it['src_mtime'],
@@ -1067,6 +1087,7 @@ class _TransferBatch:
                     'run_id': self.run_id,
                     'related_owner_key': src_owner_key,
                     'related_path': it['source_logical_path'],
+                    'base_snapshot': base_snapshot,
                 })
 
         for owner_key, entries in hashes_by_owner.items():
@@ -1084,24 +1105,124 @@ class _TransferBatch:
                     dest_rel_path=it['dest_rel_path'],
                 )
 
-    def _remove_sources(self, items):
-        target_owner_key = self.target_owner['owner_key'] if self.target_owner else ''
-        removed = []
+    @staticmethod
+    def _removal_blocker(it):
+        """Reason the source must be kept, or None when it may be unlinked."""
+        try:
+            if not _same_file_state(
+                    os.stat(it['source_path'], follow_symlinks=False), it['src_stat']):
+                return f"Source file changed before removal; kept source intact: {it['source_path']}"
+        except OSError as e:
+            return f'Cannot verify source before removal: {e}'
+        try:
+            if not _same_file_state(
+                    os.stat(it['dest_full_path'], follow_symlinks=False), it['dest_stat']):
+                return (
+                    'Destination changed before source removal; kept source intact: '
+                    f"{it['dest_full_path']}"
+                )
+        except OSError as e:
+            return f'Destination missing before source removal; kept source intact: {e}'
+        return None
+
+    def _removal_event(self, it):
+        owner = it['source_owner']
+        return {
+            'timestamp': int(time.time()),
+            'action': 'remove',
+            'owner_key': owner['owner_key'],
+            'owner_type': owner['owner_type'],
+            'owner_id': owner['owner_id'],
+            'owner_name': owner['owner_name'],
+            'path': it['source_logical_path'],
+            'size': it['size'],
+            'mtime': it['src_mtime'],
+            'file_hash': it['file_hash'],
+            'algorithm': 'sha256',
+            'run_id': self.run_id,
+            'related_owner_key': self.target_owner['owner_key'] if self.target_owner else '',
+            'related_path': it['dest_rel_path'] or it['dest_full_path'],
+        }
+
+    def _retract_additions(self, items):
+        """Cancel our own ledger additions for destinations replaced after publication.
+
+        Removals match by file identity, so this cancels exactly our addition and
+        never whatever another writer put at the same path.
+        """
+        if not self.target_owner:
+            return
+        events = []
         for it in items:
+            if not it['dest_rel_path']:
+                continue
+            events.append({
+                'timestamp': int(time.time()),
+                'action': 'remove',
+                'owner_key': self.target_owner['owner_key'],
+                'owner_type': 'media',
+                'owner_id': self.target_owner['owner_id'],
+                'owner_name': self.target_owner['owner_name'],
+                'path': it['dest_rel_path'],
+                'size': it['size'],
+                'mtime': it['dest_mtime'],
+                'file_hash': it['file_hash'],
+                'algorithm': 'sha256',
+                'run_id': self.run_id,
+            })
+        if events:
             try:
-                # Batching widens the window between writing the destination and
-                # unlinking the source, so re-check both right before unlinking.
-                if not _same_file_state(
-                        os.stat(it['source_path'], follow_symlinks=False), it['src_stat']):
-                    raise OSError(
-                        f"Source file changed before removal; kept source intact: {it['source_path']}"
-                    )
-                if not _same_file_state(
-                        os.stat(it['dest_full_path'], follow_symlinks=False), it['dest_stat']):
-                    raise OSError(
-                        f"Destination changed before source removal; kept source intact: "
-                        f"{it['dest_full_path']}"
-                    )
+                index_db.append_ledger_events(self.target_owner['owner_key'], events)
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+
+    def _remove_sources(self, items):
+        # 1. Batching widens the window between writing a destination and
+        #    unlinking its source, so verify both again first.
+        ready = []
+        replaced = []
+        for it in items:
+            blocker = self._removal_blocker(it)
+            if blocker:
+                if blocker.startswith('Destination'):
+                    replaced.append(it)
+                _record(self.task_id, self.log, it['source_logical_path'], it['dest_full_path'],
+                        it['size'], error=f'Copied to destination, but {blocker}',
+                        file_hash=it['file_hash'], dest_rel_path=it['dest_rel_path'])
+                continue
+            ready.append(it)
+        self._retract_additions(replaced)
+
+        # 2. Record removals BEFORE unlinking. A recorded removal whose unlink
+        #    then fails only under-counts replicas; an unlink whose record is
+        #    lost would leave a phantom replica behind.
+        recorded = []
+        by_owner = {}
+        for it in ready:
+            owner_key = it['source_owner']['owner_key']
+            if owner_key:
+                by_owner.setdefault(owner_key, []).append(it)
+            else:
+                recorded.append(it)
+        for owner_key, group in by_owner.items():
+            try:
+                index_db.append_ledger_events(owner_key, [self._removal_event(it) for it in group])
+            except Exception as ledger_err:  # noqa: BLE001
+                for it in group:
+                    _record(self.task_id, self.log, it['source_logical_path'],
+                            it['dest_full_path'], it['size'],
+                            error=f'Failed to record source removal (source kept): {ledger_err}',
+                            file_hash=it['file_hash'], dest_rel_path=it['dest_rel_path'])
+                continue
+            recorded.extend(group)
+
+        # 3. Unlink, re-verifying immediately before each unlink.
+        completed = []
+        for it in recorded:
+            try:
+                blocker = self._removal_blocker(it)
+                if blocker:
+                    raise OSError(blocker)
                 os.unlink(it['source_path'])
             except OSError as rm_err:
                 _record(self.task_id, self.log, it['source_logical_path'], it['dest_full_path'],
@@ -1109,50 +1230,7 @@ class _TransferBatch:
                         error=f'Copied to destination, but failed to remove source: {rm_err}',
                         file_hash=it['file_hash'], dest_rel_path=it['dest_rel_path'])
                 continue
-            removed.append((it, int(time.time())))
-
-        completed = []
-        by_owner = {}
-        for it, removed_at in removed:
-            owner_key = it['source_owner']['owner_key']
-            if owner_key:
-                by_owner.setdefault(owner_key, []).append((it, removed_at))
-            else:
-                completed.append(it)
-
-        for owner_key, group in by_owner.items():
-            events = []
-            for it, removed_at in group:
-                owner = it['source_owner']
-                events.append({
-                    'timestamp': removed_at,
-                    'action': 'remove',
-                    'owner_key': owner_key,
-                    'owner_type': owner['owner_type'],
-                    'owner_id': owner['owner_id'],
-                    'owner_name': owner['owner_name'],
-                    'path': it['source_logical_path'],
-                    'size': it['size'],
-                    'mtime': it['src_mtime'],
-                    'file_hash': it['file_hash'],
-                    'algorithm': 'sha256',
-                    'run_id': self.run_id,
-                    'related_owner_key': target_owner_key,
-                    'related_path': it['dest_rel_path'] or it['dest_full_path'],
-                })
-            try:
-                index_db.append_ledger_events(owner_key, events)
-            except Exception as ledger_err:  # noqa: BLE001
-                for it, _removed_at in group:
-                    _record(self.task_id, self.log, it['source_logical_path'],
-                            it['dest_full_path'], it['size'],
-                            error=(
-                                'Source moved and deleted, but failed to record removal '
-                                f'ledger (rescan source): {ledger_err}'
-                            ),
-                            file_hash=it['file_hash'], dest_rel_path=it['dest_rel_path'])
-                continue
-            completed.extend(it for it, _removed_at in group)
+            completed.append(it)
 
         if not completed:
             return
@@ -1210,6 +1288,7 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
             item_owner_type = item_owner.get('owner_type', source_owner_type)
             item_owner_id = item_owner.get('owner_id', source_owner_id)
             item_owner_name = item_owner.get('owner_name', source_owner_name)
+            item_hash_owner = item_owner.get('hash_owner_key') or item_owner_key
             item_snapshot_os = file_info.get('_snapshot_os') or snapshot_os
 
             source_path = file_info['full_path']
@@ -1312,6 +1391,7 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
                     'owner_type': item_owner_type,
                     'owner_id': item_owner_id,
                     'owner_name': item_owner_name,
+                    'hash_owner_key': item_hash_owner,
                 },
                 'dest_full_path': dest_full_path,
                 'dest_rel_path': dest_rel_path,

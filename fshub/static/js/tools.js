@@ -248,6 +248,22 @@ async function loadMediaList() {
         }
     }
 
+    // Media without a volume fingerprint or anchor (e.g. registered by older
+    // versions) can be bound to a disk while keeping their id.
+    const bindSel = document.getElementById('media-bind-existing');
+    if (bindSel) {
+        const prev = bindSel.value;
+        bindSel.innerHTML = '<option value="">Register as a new medium</option>';
+        media.filter((m) => m.media_id && !m.volume_fingerprint && !m.has_marker).forEach((m) => {
+            const opt = document.createElement('option');
+            opt.value = m.media_id;
+            opt.dataset.mediaName = m.name || '';
+            opt.textContent = `Bind to existing unbound medium: ${m.name || m.media_id}`;
+            bindSel.appendChild(opt);
+        });
+        if (prev) bindSel.value = prev;
+    }
+
     const scanMediaSel = document.getElementById('scan-media-select');
     if (scanMediaSel) {
         const prev = scanMediaSel.value;
@@ -300,6 +316,19 @@ async function addStorageMedia(event) {
         size_bytes: sizeGb > 0 ? Math.round(sizeGb * 1024 * 1024 * 1024) : 0,
     };
 
+    const bindSel = document.getElementById('media-bind-existing');
+    const bindId = bindSel ? bindSel.value : '';
+    if (bindId) {
+        payload.media_id = bindId;
+    } else if (mountPath && bindSel && bindSel.options.length > 1) {
+        const proceed = confirm(
+            'Some media registered earlier have no volume binding yet. If this disk is one of them, '
+            + 'choose it under "Bind to existing" instead; registering it as new makes its old and '
+            + 'new scans count as two separate locations.\n\nRegister as a new medium anyway?',
+        );
+        if (!proceed) return;
+    }
+
     const { ok, data } = await apiJson('/api/v1/media/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -315,6 +344,7 @@ async function addStorageMedia(event) {
     document.getElementById('media-name').value = '';
     if (document.getElementById('media-mount-path')) document.getElementById('media-mount-path').value = '';
     document.getElementById('media-size-gb').value = '';
+    if (bindSel) bindSel.value = '';
     await loadMediaList();
 }
 
@@ -1015,6 +1045,13 @@ function initOtherTabs() {
         document.getElementById('add-device-section').style.display = 'none';
     });
     document.getElementById('add-media-form').addEventListener('submit', addStorageMedia);
+    document.getElementById('media-bind-existing')?.addEventListener('change', (e) => {
+        const opt = e.target.selectedOptions[0];
+        const nameInput = document.getElementById('media-name');
+        if (opt && opt.value && nameInput && !nameInput.value.trim()) {
+            nameInput.value = opt.dataset.mediaName || '';
+        }
+    });
     const mediaRefreshBtn = document.getElementById('media-refresh-btn');
     if (mediaRefreshBtn) {
         mediaRefreshBtn.addEventListener('click', loadMediaList);

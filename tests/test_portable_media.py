@@ -429,8 +429,9 @@ def test_ledger_overwrite_rescan_cutoff_and_media_to_media_move_accounting(clien
     """Verify replica accuracy across:
     1) overwriting a path with a new hash supersedes the old hash,
     2) moving from USB-A to USB-B leaves location_count == 1 (no stale backup_copies ghost),
-    3) deleting a file on USB and rescanning cuts off old ledger adds in both
-       replica queries and retirement analysis."""
+    3) deleting a file on USB and rescanning supersedes old ledger adds in both
+       replica queries and retirement analysis -- even within the same second,
+       because additions are tied to the snapshot they were made on top of."""
     src_dir = tmp_path / 'src_acct'
     src_dir.mkdir()
     f = src_dir / 'data.bin'
@@ -480,10 +481,9 @@ def test_ledger_overwrite_rescan_cutoff_and_media_to_media_move_accounting(clien
     assert len(rep_after_ab['ledger_copies']) == 1
     assert rep_after_ab['ledger_copies'][0]['media_id'] == id_b
 
-    # Now delete the file from USB-B and take a newer snapshot of USB-B -> ledger add is cut off
+    # Now delete the file from USB-B and take a newer snapshot of USB-B -> ledger add is superseded
     for p in (usb_b / 'migrated').rglob('data.bin'):
         p.unlink()
-    time.sleep(1.1)  # ensure newer integer scan_finish timestamp than ledger event
     run_scan_to_snapshot(str(usb_b), media_id=id_b, media_name='USB-B')
 
     # Local host snapshot of src_dir (which still has v2) should see 0 external copies
@@ -756,6 +756,10 @@ def test_batched_move_keeps_source_when_destination_replaced_before_unlink(
     assert st['removed_source_files'] == 1
     assert (src_dir / 'a.bin').read_bytes() == b'A' * 64
     assert not (src_dir / 'b.bin').exists()
+    # Our already-published addition for the replaced destination is retracted
+    # (identity-matched), so it no longer counts as a replica.
+    assert index_db.query_hash_replicas(hashlib.sha256(b'A' * 64).hexdigest())['location_count'] == 0
+    assert index_db.query_hash_replicas(hashlib.sha256(b'B' * 64).hexdigest())['location_count'] == 1
 
 
 def test_transfer_rejects_duplicate_destinations_from_two_media(client, tmp_path):
@@ -943,3 +947,255 @@ def test_move_fsyncs_parents_of_new_destination_directories(client, tmp_path, mo
     assert created_dirs
     for d in created_dirs:
         assert os.path.normcase(os.path.abspath(os.path.dirname(d))) in synced, d
+
+
+# --- Legacy media: hash namespace by path format, binding keeps the id -------
+
+def _write_legacy_media(config, media_id, name):
+    """A name-only medium as registered by versions before portable media."""
+    path = os.path.join(config.devices_dir, 'media_oldhost.jl')
+    with open(path, 'a', encoding='utf-8') as f:
+        f.write(json.dumps({'media_id': media_id, 'name': name, 'media_type': 'External HDD'}) + '\n')
+
+
+def test_legacy_media_snapshot_keeps_its_hashes(config):
+    """Pre-portable media snapshots (host paths) keep joining their device-keyed hashes."""
+    import gzip
+
+    dev = 'dev_host_a'
+    root = {
+        'p': '/mnt/usb', 'device_id': dev, 'device_name': 'A',
+        'media_id': 'legacy_media_1', 'media_name': 'USB', 'os_name': 'Linux',
+        'start_scan_time': 1000, 'finish_scan_time': 1001,
+        'f': ['a.bin'], 's': [5], 't': [[900, 900, 900]], 'd': [],
+    }
+    fn = 'snapshot_1000_1_abcd.jsonl.gz'
+    with gzip.open(os.path.join(config.snapshot_dir, fn), 'wt') as f:
+        f.write(json.dumps(root) + '\n')
+    index_db.append_hash_records(dev, [{
+        'full_path': '/mnt/usb/a.bin', 'size': 5, 'mtime': 900,
+        'algorithm': 'sha256', 'full_hash': 'h1',
+    }])
+    index_db.index_snapshot_records(fn, [root])
+
+    meta = index_db.get_snapshot_meta(fn)
+    assert meta['owner_key'] == 'media:legacy_media_1'
+    assert meta['hash_owner'] == dev
+    coverage = {c['filename']: c for c in index_db.get_hash_coverage_stats()}
+    assert coverage[fn]['hashed_files'] == 1
+
+
+def test_unbound_media_scan_keeps_host_paths_and_is_hashable(client, config, tmp_path):
+    """Scanning a name-only (legacy) medium must not produce an unhashable portable snapshot."""
+    _write_legacy_media(config, 'media_legacy_unbound', 'OldDisk')
+    disk = tmp_path / 'old_disk'
+    disk.mkdir()
+    (disk / 'photo.jpg').write_bytes(b'jpeg bytes')
+
+    snap = run_scan_to_snapshot(str(disk), media_id='media_legacy_unbound')['result_file']
+    meta = index_db.get_snapshot_meta(snap)
+    assert meta['os_name'] != 'Portable'
+    assert meta['owner_key'] == 'media:media_legacy_unbound'
+    files = get_filtered_files(snap, [], [])
+    assert files[0]['full_path'] == os.path.join(str(disk), 'photo.jpg')
+
+    h = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap})
+    assert h.status_code == 202
+    st = _wait_for_hash(client, h.get_json()['task_id'])
+    assert st['status'] == 'completed'
+    assert st['result']['files_newly_hashed'] == 1
+
+
+def test_bind_legacy_media_keeps_id_and_supersedes_legacy_snapshot(client, config, tmp_path):
+    """Binding a disk to its legacy entry keeps the id, so old and new scans are one location."""
+    _write_legacy_media(config, 'media_legacy_bind', 'OldDisk')
+    disk = tmp_path / 'bind_disk'
+    disk.mkdir()
+    payload = b'legacy archive payload'
+    (disk / 'archive.bin').write_bytes(payload)
+    file_hash = hashlib.sha256(payload).hexdigest()
+
+    legacy_snap = run_scan_to_snapshot(str(disk), media_id='media_legacy_bind')['result_file']
+    h = client.post('/api/v1/hash/calculate', json={'snapshot_filename': legacy_snap})
+    assert _wait_for_hash(client, h.get_json()['task_id'])['status'] == 'completed'
+    assert index_db.query_hash_replicas(file_hash)['location_count'] == 1
+
+    reg = client.post('/api/v1/media/register', json={
+        'name': 'OldDisk', 'mount_path': str(disk), 'media_id': 'media_legacy_bind',
+        'write_marker': True,
+    })
+    assert reg.status_code == 200, reg.get_json()
+    assert reg.get_json()['media']['media_id'] == 'media_legacy_bind'
+    assert media_mod.has_portable_binding(media_mod.get_media_by_id('media_legacy_bind'))
+
+    portable_snap = run_scan_to_snapshot(str(disk), media_id='media_legacy_bind')['result_file']
+    assert index_db.get_snapshot_meta(portable_snap)['os_name'] == 'Portable'
+    assert index_db.get_snapshot_meta(legacy_snap)['is_active'] == 0
+    h2 = client.post('/api/v1/hash/calculate', json={'snapshot_filename': portable_snap})
+    assert _wait_for_hash(client, h2.get_json()['task_id'])['status'] == 'completed'
+
+    rep = index_db.query_hash_replicas(file_hash)
+    assert rep['location_count'] == 1
+    assert [c['snapshot'] for c in rep['snapshot_copies']] == [portable_snap]
+
+
+def test_register_rejects_binding_a_volume_registered_under_another_id(client, config, tmp_path):
+    _write_legacy_media(config, 'media_legacy_conflict', 'OldDisk')
+    disk = tmp_path / 'conflict_disk'
+    disk.mkdir()
+    first = client.post('/api/v1/media/register', json={
+        'name': 'NewDisk', 'mount_path': str(disk), 'write_marker': True,
+    })
+    assert first.status_code == 200
+
+    second = client.post('/api/v1/media/register', json={
+        'name': 'OldDisk', 'mount_path': str(disk), 'media_id': 'media_legacy_conflict',
+        'write_marker': True,
+    })
+    assert second.status_code == 400
+    assert 'already registered' in second.get_json()['error']
+
+
+def test_metadata_only_update_preserves_marker_binding(client, tmp_path):
+    usb, media_id = _register_usb(client, tmp_path, 'RenameUSB')
+    resp = client.post('/api/v1/media/register', json={'name': 'Renamed', 'media_id': media_id})
+    assert resp.status_code == 200
+    record = media_mod.get_media_by_id(media_id)
+    assert record['name'] == 'Renamed'
+    assert record['has_marker'] is True
+    assert media_mod.has_portable_binding(record)
+
+
+# --- Ledger overlay: identity- and lineage-based, never clock-based ----------
+
+def _ledger_add(owner_key, path, file_hash, **extra):
+    ev = {
+        'action': 'add', 'owner_key': owner_key, 'owner_type': 'media',
+        'owner_id': owner_key.split(':', 1)[-1], 'owner_name': 'X',
+        'path': path, 'size': 5, 'mtime': 1700000000,
+        'file_hash': file_hash, 'algorithm': 'sha256', 'base_snapshot': '',
+    }
+    ev.update(extra)
+    return ev
+
+
+def test_ledger_addition_is_superseded_by_newer_snapshot_despite_clock_skew(client, tmp_path):
+    """A future-dated addition (fast clock on another host) must not outlive a newer scan."""
+    usb, media_id = _register_usb(client, tmp_path, 'SkewUSB')
+    owner = f'media:{media_id}'
+    ghost = 'c' * 64
+    index_db.append_ledger_events(owner, [
+        _ledger_add(owner, '/ghost.bin', ghost, timestamp=int(time.time()) + 3600),
+    ])
+    assert index_db.query_hash_replicas(ghost)['location_count'] == 1
+
+    run_scan_to_snapshot(str(usb), media_id=media_id)  # the file is not on the medium
+    assert index_db.query_hash_replicas(ghost)['location_count'] == 0
+
+
+def test_removal_matches_snapshot_rows_regardless_of_timestamps(client, tmp_path):
+    """A removal recorded with an 'older' clock still removes the matching snapshot row."""
+    src = tmp_path / 'identity_src'
+    src.mkdir()
+    payload = b'identity matched'
+    (src / 'i.bin').write_bytes(payload)
+    file_hash = hashlib.sha256(payload).hexdigest()
+
+    snap = run_scan_to_snapshot(str(src))['result_file']
+    h = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap})
+    assert _wait_for_hash(client, h.get_json()['task_id'])['status'] == 'completed'
+    assert index_db.query_hash_replicas(file_hash)['location_count'] == 1
+
+    meta = index_db.get_snapshot_meta(snap)
+    row = get_filtered_files(snap, [], [])[0]
+    index_db.append_ledger_events(meta['owner_key'], [{
+        'timestamp': 1,  # far older than the scan: must not matter
+        'action': 'remove', 'owner_key': meta['owner_key'], 'owner_type': 'device',
+        'owner_id': meta['device_id'], 'owner_name': '', 'path': row['full_path'],
+        'size': row['size'], 'mtime': row['modified'], 'file_hash': file_hash,
+        'algorithm': 'sha256',
+    }])
+    rep = index_db.query_hash_replicas(file_hash)
+    assert rep['snapshot_copies'] == []
+    assert rep['location_count'] == 0
+
+
+def test_contradicting_additions_are_ordered_only_within_one_writer(config):
+    owner = 'media:writer_test'
+    h1, h2, h3, h4 = ('1' * 64), ('2' * 64), ('3' * 64), ('4' * 64)
+    index_db.append_ledger_events(owner, [
+        # Same writer: its sequence decides, the later write wins.
+        _ledger_add(owner, '/same.bin', h1, writer='hostA', seq=1),
+        _ledger_add(owner, '/same.bin', h2, writer='hostA', seq=2),
+        # Different writers: cannot be ordered without clocks -> nothing counts.
+        _ledger_add(owner, '/split.bin', h3, writer='hostA', seq=3),
+        _ledger_add(owner, '/split.bin', h4, writer='hostB', seq=1),
+    ])
+    counts = {h: index_db.query_hash_replicas(h)['location_count'] for h in (h1, h2, h3, h4)}
+    assert counts == {h1: 0, h2: 1, h3: 0, h4: 0}
+
+
+def test_folder_backup_removal_matches_the_destination_owner(config):
+    """A backup made from another host's snapshot is retired by removals on the target's owner."""
+    from fshub.utils import get_machine_id
+
+    local = get_machine_id()
+    dest = '/data/backups/x.bin'
+    file_hash = 'd' * 64
+    log_path = os.path.join(config.backup_log_dir, 'target_run1_1.jl')
+    with open(log_path, 'w', encoding='utf-8') as f:
+        f.write(json.dumps({
+            'backup_type': 'folder', 'run_id': 'run1', 'timestamp': 1000,
+            'source_device_id': 'other-host', 'target_owner_key': local,
+            'target_path': '/data/backups', 'backup_target_name': 'target',
+        }) + '\n')
+        f.write(json.dumps({
+            'timestamp': 1000, 'src_path': '/models/x.bin', 'dest_path': dest,
+            'filesize': 5, 'action': 'backup', 'result': 'success',
+            'file_hash': file_hash, 'algorithm': 'sha256',
+        }) + '\n')
+    assert index_db.query_hash_replicas(file_hash)['location_count'] == 1
+
+    index_db.append_ledger_events(local, [{
+        'action': 'remove', 'owner_key': local, 'owner_type': 'device', 'owner_id': local,
+        'path': dest, 'size': 5, 'mtime': 0, 'file_hash': file_hash, 'algorithm': 'sha256',
+    }])
+    rep = index_db.query_hash_replicas(file_hash)
+    assert rep['backup_copies'] == []
+    assert rep['location_count'] == 0
+
+
+def test_move_records_removal_before_unlink(client, tmp_path, monkeypatch):
+    """If unlinking fails after the removal was recorded, replicas are under-counted, never over."""
+    import fshub.api.backup as backup_module
+
+    src = tmp_path / 'unlink_src'
+    src.mkdir()
+    payload = b'stubborn file'
+    (src / 's.bin').write_bytes(payload)
+    file_hash = hashlib.sha256(payload).hexdigest()
+    snap = run_scan_to_snapshot(str(src))['result_file']
+    h = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap})
+    assert _wait_for_hash(client, h.get_json()['task_id'])['status'] == 'completed'
+
+    real_unlink = os.unlink
+    victim = os.path.normcase(str(src / 's.bin'))
+
+    def failing_unlink(path, *args, **kwargs):
+        if os.path.normcase(str(path)) == victim:
+            raise PermissionError('simulated: file is locked')
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(backup_module.os, 'unlink', failing_unlink)
+    mv = client.post('/api/v1/transfer', json={
+        'snapshot_filename': snap, 'target_path': str(tmp_path / 'unlink_target'), 'mode': 'move',
+    })
+    assert mv.status_code == 200
+    st = _wait_for_backup(client, mv.get_json()['task_id'])
+    assert st['status'] == 'completed_with_errors'
+    assert st['removed_source_files'] == 0
+    assert (src / 's.bin').exists()
+
+    rep = index_db.query_hash_replicas(file_hash)
+    assert rep['snapshot_copies'] == []      # recorded as removed: under-count
+    assert rep['location_count'] == 1        # only the destination copy

@@ -763,6 +763,19 @@ def get_online_media_status():
     return registered_out, detected_out
 
 
+def has_portable_binding(record):
+    """True when a registered portable medium can be recognized on any machine.
+
+    That needs a volume fingerprint or an on-media anchor. Name-only (legacy)
+    registrations can never be resolved to a mount, so they keep host paths.
+    """
+    return bool(
+        record
+        and record.get('portable', True)
+        and (record.get('volume_fingerprint') or record.get('has_marker'))
+    )
+
+
 def resolve_media_mount_path(media_id):
     """Return the current local mount path for ``media_id``, or ``None`` if offline."""
     if not media_id:
@@ -801,10 +814,24 @@ def register_media(name, mount_path='', media_type='External HDD', portable=True
         existing, _method, _warn = _match_volume_to_registry(vol_info, registry)
 
     if media_id:
-        for item in registry:
-            if item.get('media_id') == media_id:
-                existing = item
-                break
+        # Binding a volume to an existing (e.g. legacy, name-only) medium keeps
+        # its id, so its snapshots stay one location instead of two.
+        requested = next((m for m in registry if m.get('media_id') == media_id), None)
+        if vol_info is not None:
+            if existing is not None and existing['media_id'] != media_id:
+                raise ValueError(
+                    f"This volume is already registered as "
+                    f"'{existing.get('name') or existing['media_id']}' ({existing['media_id']})"
+                )
+            req_fp = (requested or {}).get('volume_fingerprint') or ''
+            vol_fp = vol_info.get('volume_fingerprint') or ''
+            if req_fp and vol_fp and req_fp != vol_fp:
+                raise ValueError(
+                    f"Medium '{requested.get('name') or media_id}' is already bound "
+                    f"to a different volume"
+                )
+        if requested is not None:
+            existing = requested
 
     now = int(time.time())
     if existing is not None:
@@ -871,7 +898,11 @@ def register_media(name, mount_path='', media_type='External HDD', portable=True
         except OSError as e:
             marker_error = str(e)
 
-    record['has_marker'] = marker_written or bool(vol_info and vol_info.get('marker'))
+    if vol_info is not None:
+        record['has_marker'] = marker_written or bool(vol_info.get('marker'))
+    else:
+        # Metadata-only update: the anchor on the medium is unchanged.
+        record['has_marker'] = bool(existing and existing.get('has_marker'))
 
     if mount_path and not record['volume_fingerprint'] and not record['has_marker']:
         detail = f' ({marker_error})' if marker_error else ''

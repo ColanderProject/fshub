@@ -629,26 +629,26 @@ def run_scan_to_snapshot(scan_path, use_index=False, counters=None,
     is_portable_media = False
     if media_id:
         reg_media = media_mod.get_media_by_id(media_id)
-        is_portable_media = bool(reg_media is None or reg_media.get('portable', True))
         if not media_name and reg_media:
             media_name = reg_media.get('name', '')
-        if is_portable_media:
+        # Only a medium recognizable on any machine gets mount-independent
+        # (portable) paths. Unbound or legacy media keep host paths, as before
+        # portable media existed, so their snapshots stay hashable and
+        # backup-able on the scanning device.
+        if media_mod.has_portable_binding(reg_media):
             resolved_mount = media_mod.resolve_media_mount_path(media_id)
-            is_bound_media = bool(
-                reg_media and (reg_media.get('volume_fingerprint') or reg_media.get('has_marker'))
-            )
-            if is_bound_media and not resolved_mount:
+            if not resolved_mount:
                 raise ValueError(
                     f"Portable media '{media_name or media_id}' is currently offline"
                 )
-            if resolved_mount:
-                norm_scan = os.path.normcase(os.path.realpath(scan_path)).rstrip(os.sep) or os.sep
-                norm_mount = os.path.normcase(os.path.realpath(resolved_mount)).rstrip(os.sep) or os.sep
-                if norm_scan != norm_mount:
-                    raise ValueError(
-                        f"Portable media '{media_name or media_id}' must be scanned from "
-                        f"its mount root ({resolved_mount}), not {scan_path}"
-                    )
+            norm_scan = os.path.normcase(os.path.realpath(scan_path)).rstrip(os.sep) or os.sep
+            norm_mount = os.path.normcase(os.path.realpath(resolved_mount)).rstrip(os.sep) or os.sep
+            if norm_scan != norm_mount:
+                raise ValueError(
+                    f"Portable media '{media_name or media_id}' must be scanned from "
+                    f"its mount root ({resolved_mount}), not {scan_path}"
+                )
+            is_portable_media = True
 
     effective_skips = list(skip_prefixes or [])
     if skip_portable_mounts and not media_id:

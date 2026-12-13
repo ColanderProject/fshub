@@ -294,9 +294,9 @@ def _execute_persistent_hash(task_id, stop_event, data, only_size_collisions=Fal
     if meta is None:
         raise ValueError(f'Snapshot not loaded: {snapshot_filename}')
 
-    owner_key = meta.get('owner_key') or index_db.owner_key_for_snapshot(
-        meta['device_id'], meta.get('media_id', ''),
-    )
+    # Hash records live in the snapshot's path namespace: the medium for
+    # portable (media-relative) snapshots, otherwise the scanning device.
+    owner_key = index_db.snapshot_hash_owner(meta)
     media_mount_root = None
     if meta.get('media_id') and meta.get('os_name') == 'Portable':
         media_mount_root = media_mod.resolve_media_mount_path(meta['media_id'])
