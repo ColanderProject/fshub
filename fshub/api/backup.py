@@ -117,6 +117,8 @@ def _create_task(total_files, skipped_duplicates=0, mode='copy'):
             'failed_files': 0,
             'skipped_duplicates': skipped_duplicates,
             'bytes_transferred': 0,
+            'metadata_failed_files': 0,
+            'warnings': [],
             'current_file': None,
             'start_time': time.time(),
             'error': None,
@@ -173,11 +175,63 @@ def _finish_task(task_id):
             return
 
         failed = task['failed_files']
-        task['status'] = 'completed_with_errors' if failed else 'completed'
+        metadata_failed = task.get('metadata_failed_files', 0)
+        task['status'] = 'completed_with_errors' if (failed or metadata_failed) else 'completed'
         task['progress'] = 100
         task['current_file'] = None
+        messages = []
         if failed:
-            task['error'] = f"{failed} of {task['total_files']} files failed"
+            messages.append(f"{failed} of {task['total_files']} files failed")
+        if metadata_failed:
+            messages.append(
+                f'{metadata_failed} copied file(s) have no replica metadata recorded; '
+                f'rescan the target to account for them'
+            )
+        if messages:
+            task['error'] = '; '.join(messages)
+
+
+def _record_metadata_warning(task_id, items, message):
+    """Flag copied files whose replica metadata was not recorded (copy mode)."""
+    with backup_lock:
+        task = backup_tasks.get(task_id)
+        if task is None:
+            return
+        task['metadata_failed_files'] = task.get('metadata_failed_files', 0) + len(items)
+        warnings = task.setdefault('warnings', [])
+        for it in items:
+            if len(warnings) >= MAX_REPORTED_ERRORS:
+                break
+            warnings.append({'path': it['source_logical_path'], 'warning': message})
+
+
+# Destinations being written by running folder transfers, so two concurrent
+# transfers can never overwrite each other's output before metadata
+# persistence and (move mode) source removal finish.
+_dest_reservations = {}   # normalized destination path -> reservation id
+_reservation_paths = {}   # reservation id -> normalized destination paths
+
+
+def _reserve_destinations(dest_keys):
+    """Atomically reserve ``dest_keys``; return ``(reservation_id, conflicting_path)``."""
+    with backup_lock:
+        for key in dest_keys:
+            if key in _dest_reservations:
+                return None, key
+        reservation_id = uuid.uuid4().hex
+        for key in dest_keys:
+            _dest_reservations[key] = reservation_id
+        _reservation_paths[reservation_id] = list(dest_keys)
+        return reservation_id, None
+
+
+def _release_destinations(reservation_id):
+    if not reservation_id:
+        return
+    with backup_lock:
+        for key in _reservation_paths.pop(reservation_id, []):
+            if _dest_reservations.get(key) == reservation_id:
+                del _dest_reservations[key]
 
 
 def _open_log(backup_target_name, backup_name, file_count, meta):
@@ -221,6 +275,23 @@ def _file_still_matches_snapshot(file_info):
     except OSError:
         return False
     return st.st_size == expected_size and int(st.st_mtime) == int(expected_mtime)
+
+
+def _makedirs(path, durable=False):
+    """``os.makedirs(path, exist_ok=True)``; when ``durable``, also fsync the
+    parent of every directory it created so the new entries survive power loss."""
+    created = []
+    probe = path
+    while probe and not os.path.isdir(probe):
+        created.append(probe)
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    os.makedirs(path, exist_ok=True)
+    if durable:
+        for new_dir in reversed(created):
+            _fsync_dir(os.path.dirname(new_dir))
 
 
 def _fsync_dir(dir_path):
@@ -532,8 +603,13 @@ def _prepare_backup(data, backup_type):
 
     # Guard against overlapping folder transfers where writing one file's
     # destination would overwrite another selected source before it is read.
+    # Also reject two selected files mapping to one destination (e.g. A/foo.bin
+    # and B/foo.bin on two portable media): the second would silently replace
+    # the first, and in move mode both sources would be deleted.
+    dest_keys = []
     if backup_type == 'folder':
         src_set = {os.path.normcase(os.path.realpath(f['full_path'])) for f in files_to_backup}
+        dest_owner = {}
         for f in files_to_backup:
             src_real = os.path.normcase(os.path.realpath(f['full_path']))
             logical = f.get('_snap_path') or f['full_path']
@@ -549,6 +625,15 @@ def _prepare_backup(data, backup_type):
                         f"collides with another selected source file"
                     ),
                 }, 400)
+            if dest_real in dest_owner:
+                return None, ({
+                    'error': (
+                        f"Duplicate destination rejected: '{dest_owner[dest_real]}' and "
+                        f"'{f['full_path']}' would both be written to '{dest_real}'"
+                    ),
+                }, 400)
+            dest_owner[dest_real] = f['full_path']
+        dest_keys = list(dest_owner)
 
     target_name = (
         data.get('backup_target_name')
@@ -570,6 +655,7 @@ def _prepare_backup(data, backup_type):
         'target_media_name': target_info['target_media_name'],
         'target_media_mount': target_info['target_media_mount'],
         'files': files_to_backup,
+        'dest_keys': dest_keys,
         'skipped_files': skipped_files,
         'meta': {
             'backup_target_name': target_name,
@@ -675,12 +761,19 @@ def create_folder_backup():
             'dry_run': True,
         })
 
+    reservation_id, conflict = _reserve_destinations(ctx['dest_keys'])
+    if conflict:
+        return jsonify({
+            'error': f"Destination '{conflict}' is being written by another running transfer",
+        }), 409
+
     try:
         log, run_id = _open_log(
             ctx['meta']['backup_target_name'], ctx['meta']['backup_name'],
             len(ctx['files']), ctx['meta'],
         )
     except (UnsafePathError, OSError) as e:
+        _release_destinations(reservation_id)
         return jsonify({'error': str(e)}), 400
 
     for sf in ctx['skipped_files']:
@@ -713,6 +806,7 @@ def create_folder_backup():
                 'media_name': ctx['target_media_name'],
                 'mount_path': ctx['target_media_mount'],
             } if ctx['target_media_id'] else None,
+            reservation_id,
         ),
         daemon=True,
     ).start()
@@ -782,7 +876,8 @@ def perform_zip_backup(task_id, files_to_backup, target_path, compress_level,
                         cancelled = True
                         break
 
-                    source_path = files_to_backup[files_processed]['full_path']
+                    file_info = files_to_backup[files_processed]
+                    source_path = file_info['full_path']
 
                     try:
                         file_size = os.path.getsize(source_path)
@@ -794,7 +889,12 @@ def perform_zip_backup(task_id, files_to_backup, target_path, compress_level,
                     if chunk_size > 0 and chunk_size + file_size > max_file_size:
                         break
 
-                    arcname = snapshot_relative_path(source_path, snapshot_os)
+                    # Name members after the snapshot path (portable media paths
+                    # are mount-independent), while still reading the disk path.
+                    arcname = snapshot_relative_path(
+                        file_info.get('_snap_path') or source_path,
+                        file_info.get('_snapshot_os') or snapshot_os,
+                    )
 
                     try:
                         with tempfile.SpooledTemporaryFile(
@@ -876,6 +976,7 @@ class _TransferBatch:
     def flush(self):
         items, self._pending = self._pending, []
         self._last_flush = time.monotonic()
+        items = self._drop_changed_destinations(items)
         if not items:
             return
         try:
@@ -888,10 +989,44 @@ class _TransferBatch:
                             it['dest_full_path'], it['size'],
                             error=f'Failed to persist replica metadata (source kept): {meta_err}',
                             file_hash=it['file_hash'], dest_rel_path=it['dest_rel_path'])
-            # Copy mode: metadata is a best-effort cache; files were already recorded.
+            else:
+                # Files were copied, but replica accounting may not see them.
+                _record_metadata_warning(
+                    self.task_id, items,
+                    f'Copied, but replica metadata could not be recorded: {meta_err}',
+                )
             return
         if self.mode == 'move':
             self._remove_sources(items)
+
+    def _drop_changed_destinations(self, items):
+        """Never publish metadata for a destination that no longer holds our bytes."""
+        kept = []
+        changed = []
+        for it in items:
+            try:
+                ok = _same_file_state(
+                    os.stat(it['dest_full_path'], follow_symlinks=False), it['dest_stat'])
+            except OSError:
+                ok = False
+            (kept if ok else changed).append(it)
+        if not changed:
+            return kept
+        if self.mode == 'move':
+            for it in changed:
+                _record(self.task_id, self.log, it['source_logical_path'], it['dest_full_path'],
+                        it['size'],
+                        error=(
+                            'Destination changed before replica metadata was recorded; '
+                            'kept source intact'
+                        ),
+                        file_hash=it['file_hash'], dest_rel_path=it['dest_rel_path'])
+        else:
+            _record_metadata_warning(
+                self.task_id, changed,
+                'Destination changed after copying; replica metadata not recorded',
+            )
+        return kept
 
     def _persist_metadata(self, items):
         target_owner_key = self.target_owner['owner_key'] if self.target_owner else ''
@@ -1034,7 +1169,8 @@ class _TransferBatch:
 
 
 def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_os,
-                          mode='copy', run_id='', source_owner=None, target_media=None):
+                          mode='copy', run_id='', source_owner=None, target_media=None,
+                          reservation_id=None):
     source_owner = source_owner or {}
     source_owner_key = source_owner.get('owner_key', '')
     source_owner_type = source_owner.get('owner_type', 'device')
@@ -1060,7 +1196,7 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
             _update_task(task_id, status='cancelled')
             return
 
-        os.makedirs(target_path, exist_ok=True)
+        _makedirs(target_path, durable=(mode == 'move'))
 
         for file_info in files_to_backup:
             if _task_status(task_id) == 'stopped':
@@ -1098,7 +1234,7 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
             src_mtime = 0
             try:
                 ensure_within(target_path, dest_dir, what='destination')
-                os.makedirs(dest_dir, exist_ok=True)
+                _makedirs(dest_dir, durable=(mode == 'move'))
                 ensure_within(target_path, dest_full_path, what='destination')
                 if target_media_mount and dest_rel_path == '/' + media_mod.MARKER_FILENAME:
                     raise UnsafePathError(
@@ -1201,6 +1337,7 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
             batch.flush()
         except Exception:  # noqa: BLE001
             traceback.print_exc()
+        _release_destinations(reservation_id)
         log.close()
         try:
             index_db.sync_backups_from_disk()

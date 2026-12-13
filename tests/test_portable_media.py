@@ -756,3 +756,190 @@ def test_batched_move_keeps_source_when_destination_replaced_before_unlink(
     assert st['removed_source_files'] == 1
     assert (src_dir / 'a.bin').read_bytes() == b'A' * 64
     assert not (src_dir / 'b.bin').exists()
+
+
+def test_transfer_rejects_duplicate_destinations_from_two_media(client, tmp_path):
+    """A/foo.bin and B/foo.bin on two media map to one destination: reject up front."""
+    usb_a, _ = _register_usb(client, tmp_path, 'DupA')
+    usb_b, _ = _register_usb(client, tmp_path, 'DupB')
+    (usb_a / 'foo.bin').write_bytes(b'from A')
+    (usb_b / 'foo.bin').write_bytes(b'from B')
+
+    resp = client.post('/api/v1/transfer', json={
+        'paths': [str(usb_a / 'foo.bin'), str(usb_b / 'foo.bin')],
+        'target_path': str(tmp_path / 'dup_target'),
+        'mode': 'move',
+    })
+    assert resp.status_code == 400
+    assert 'Duplicate destination' in resp.get_json()['error']
+    assert (usb_a / 'foo.bin').read_bytes() == b'from A'
+    assert (usb_b / 'foo.bin').read_bytes() == b'from B'
+
+
+def test_concurrent_transfers_to_same_destination_are_rejected(client, tmp_path, monkeypatch):
+    """A running transfer reserves its destinations until it finishes."""
+    import threading
+
+    import fshub.api.backup as backup_module
+
+    src = tmp_path / 'shared.bin'
+    src.write_bytes(b'shared payload')
+    target = tmp_path / 'shared_target'
+
+    release = threading.Event()
+    real_copy = backup_module._copy_and_hash
+
+    def blocking_copy(source_path, dest_fileobj):
+        release.wait(timeout=10)
+        return real_copy(source_path, dest_fileobj)
+
+    monkeypatch.setattr(backup_module, '_copy_and_hash', blocking_copy)
+    body = {'paths': [str(src)], 'target_path': str(target), 'mode': 'copy'}
+
+    first = client.post('/api/v1/transfer', json=body)
+    assert first.status_code == 200
+    second = client.post('/api/v1/transfer', json=body)
+    assert second.status_code == 409
+    assert 'another running transfer' in second.get_json()['error']
+
+    release.set()
+    assert _wait_for_backup(client, first.get_json()['task_id'])['status'] == 'completed'
+    third = client.post('/api/v1/transfer', json=body)
+    assert third.status_code == 200
+    assert _wait_for_backup(client, third.get_json()['task_id'])['status'] == 'completed'
+
+
+def test_copy_mode_reports_metadata_failures(client, tmp_path, monkeypatch):
+    """Copied files whose replica metadata failed must not finish as a clean success."""
+    src_dir = tmp_path / 'copy_meta_src'
+    src_dir.mkdir()
+    (src_dir / 'x.bin').write_bytes(b'x' * 10)
+    (src_dir / 'y.bin').write_bytes(b'y' * 10)
+    usb, media_id = _register_usb(client, tmp_path, 'CopyMetaUSB')
+
+    def failing_append(_owner_key, _events):
+        raise OSError('simulated ledger write failure')
+
+    monkeypatch.setattr(index_db, 'append_ledger_events', failing_append)
+
+    resp = client.post('/api/v1/transfer', json={
+        'paths': [str(src_dir)], 'target_media_id': media_id, 'mode': 'copy',
+    })
+    assert resp.status_code == 200
+    st = _wait_for_backup(client, resp.get_json()['task_id'])
+    assert st['status'] == 'completed_with_errors'
+    assert st['failed_files'] == 0
+    assert st['completed_files'] == 2
+    assert st['metadata_failed_files'] == 2
+    assert 'rescan the target' in st['error']
+    assert len(list(usb.rglob('*.bin'))) == 2
+
+
+def test_zip_backup_of_portable_snapshot_uses_media_relative_member_names(client, tmp_path):
+    """ZIP members of a portable snapshot must not carry the host mount path."""
+    import zipfile
+
+    usb, media_id = _register_usb(client, tmp_path, 'ZipUSB')
+    (usb / 'models').mkdir()
+    (usb / 'models' / 'a.bin').write_bytes(b'model bytes')
+    snap = run_scan_to_snapshot(str(usb), media_id=media_id)['result_file']
+
+    out_dir = tmp_path / 'zip_out'
+    resp = client.post('/api/v1/backup/zip', json={
+        'snapshot_filename': snap, 'target_path': str(out_dir),
+    })
+    assert resp.status_code == 200
+    assert _wait_for_backup(client, resp.get_json()['task_id'])['status'] == 'completed'
+
+    archives = list(out_dir.glob('*.zip'))
+    assert len(archives) == 1
+    with zipfile.ZipFile(archives[0]) as zf:
+        assert zf.namelist() == ['models/a.bin']
+
+
+def test_move_removal_hides_replica_in_other_algorithms(client, tmp_path):
+    """SHA-256 removal events from a move also apply to MD5 replica queries."""
+    src_dir = tmp_path / 'md5_src'
+    src_dir.mkdir()
+    payload = b'md5 tracked payload'
+    (src_dir / 'm.bin').write_bytes(payload)
+    md5_hex = hashlib.md5(payload).hexdigest()
+
+    snap = run_scan_to_snapshot(str(src_dir))['result_file']
+    h = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap, 'algorithm': 'md5'})
+    assert _wait_for_hash(client, h.get_json()['task_id'])['status'] == 'completed'
+    assert index_db.query_hash_replicas(md5_hex, algorithm='md5')['location_count'] == 1
+
+    mv = client.post('/api/v1/transfer', json={
+        'snapshot_filename': snap, 'target_path': str(tmp_path / 'md5_target'), 'mode': 'move',
+    })
+    assert mv.status_code == 200
+    st = _wait_for_backup(client, mv.get_json()['task_id'])
+    assert st['status'] == 'completed'
+    assert st['removed_source_files'] == 1
+
+    rep = index_db.query_hash_replicas(md5_hex, algorithm='md5')
+    assert rep['snapshot_copies'] == []
+    assert rep['location_count'] == 0
+
+
+def test_batched_move_does_not_publish_metadata_for_replaced_destination(
+        client, tmp_path, monkeypatch):
+    """A destination replaced before the batch flush gets no replica metadata."""
+    import fshub.api.backup as backup_module
+
+    src_dir = tmp_path / 'prepublish_src'
+    src_dir.mkdir()
+    (src_dir / 'a.bin').write_bytes(b'A' * 32)
+    (src_dir / 'b.bin').write_bytes(b'B' * 32)
+    _usb, media_id = _register_usb(client, tmp_path, 'PrePublishUSB')
+    monkeypatch.setattr(backup_module, 'METADATA_BATCH_SECONDS', 3600)
+
+    real_flush = backup_module._TransferBatch.flush
+
+    def clobber_then_flush(self):
+        for it in self._pending:
+            if it['dest_full_path'].endswith('a.bin'):
+                with open(it['dest_full_path'] + '.other', 'wb') as f:
+                    f.write(b'someone else wrote this')
+                os.replace(it['dest_full_path'] + '.other', it['dest_full_path'])
+        return real_flush(self)
+
+    monkeypatch.setattr(backup_module._TransferBatch, 'flush', clobber_then_flush)
+
+    resp = client.post('/api/v1/transfer', json={
+        'paths': [str(src_dir)], 'target_media_id': media_id, 'mode': 'move',
+    })
+    assert resp.status_code == 200
+    st = _wait_for_backup(client, resp.get_json()['task_id'])
+    assert st['failed_files'] == 1
+    assert st['removed_source_files'] == 1
+    assert (src_dir / 'a.bin').read_bytes() == b'A' * 32
+    assert not (src_dir / 'b.bin').exists()
+    assert index_db.query_hash_replicas(hashlib.sha256(b'A' * 32).hexdigest())['location_count'] == 0
+    assert index_db.query_hash_replicas(hashlib.sha256(b'B' * 32).hexdigest())['location_count'] == 1
+
+
+def test_move_fsyncs_parents_of_new_destination_directories(client, tmp_path, monkeypatch):
+    """Every directory created for a move is linked durably into its parent."""
+    import fshub.api.backup as backup_module
+
+    src = tmp_path / 'durable.bin'
+    src.write_bytes(b'durable')
+    usb, media_id = _register_usb(client, tmp_path, 'DurableUSB')
+
+    synced = set()
+    monkeypatch.setattr(backup_module, '_fsync_dir',
+                        lambda d: synced.add(os.path.normcase(os.path.abspath(d))))
+
+    resp = client.post('/api/v1/transfer', json={
+        'paths': [str(src)], 'target_media_id': media_id,
+        'target_subpath': 'deep/er', 'mode': 'move',
+    })
+    assert resp.status_code == 200
+    assert _wait_for_backup(client, resp.get_json()['task_id'])['status'] == 'completed'
+
+    created_dirs = [os.path.join(root, d) for root, dirs, _files in os.walk(usb) for d in dirs]
+    assert created_dirs
+    for d in created_dirs:
+        assert os.path.normcase(os.path.abspath(os.path.dirname(d))) in synced, d

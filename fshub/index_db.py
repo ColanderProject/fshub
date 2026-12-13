@@ -1650,14 +1650,16 @@ def _latest_ledger_state_map(con, algorithm='sha256'):
 
     Always replays every event for ``algorithm`` before callers filter by hash,
     so a later overwrite with a different hash at the same ``(owner_key, path)``
-    properly supersedes the earlier hash.
+    properly supersedes the earlier hash. Removal events apply regardless of
+    their algorithm: moves record SHA-256 tombstones, but a deleted file must
+    not stay a live replica in MD5/SHA-512 queries either.
     """
     rows = con.execute(
         '''SELECT event_id, timestamp, action, owner_key, owner_type, owner_id,
                   owner_name, path, size, mtime, file_hash, algorithm,
                   run_id, related_owner_key, related_path
            FROM ledger_events
-           WHERE algorithm = ?
+           WHERE algorithm = ? OR action = 'remove'
            ORDER BY timestamp ASC, id ASC''',
         (algorithm,),
     )
