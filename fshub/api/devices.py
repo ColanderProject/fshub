@@ -7,6 +7,7 @@ import time
 
 from flask import Blueprint, jsonify, request
 
+from .. import media as media_mod
 from ..config import get_config
 from ..utils import UnsafePathError, encode_name_component, get_system_info, safe_join
 from . import json_body
@@ -217,19 +218,77 @@ def device_media(hostname):
 
 @device_bp.route('/api/v1/media', methods=['GET'])
 def list_all_media():
-    """Return all registered storage media across every host."""
-    devices_dir = get_config().devices_dir
-    try:
-        entries = sorted(os.listdir(devices_dir))
-    except OSError:
-        return jsonify({'media': []})
+    """Return all registered storage media enriched with live online mount status."""
+    registered, _detected = media_mod.get_online_media_status()
+    return jsonify({'media': registered})
 
-    items = []
-    for name in entries:
-        if not (name.startswith(MEDIA_PREFIX) and name.endswith(DEVICE_SUFFIX)):
-            continue
-        path = os.path.join(devices_dir, name)
-        for record in _read_jl(path):
-            if isinstance(record, dict):
-                items.append(record)
-    return jsonify({'media': items})
+
+@device_bp.route('/api/v1/media/detected', methods=['GET'])
+def list_detected_media():
+    """Return currently mounted local volumes correlated against registered media."""
+    registered, detected = media_mod.get_online_media_status()
+    return jsonify({
+        'detected': detected,
+        'registered': registered,
+    })
+
+
+@device_bp.route('/api/v1/media/register', methods=['POST'])
+def register_storage_media():
+    """Register or update a portable/storage medium with a cross-machine stable ID."""
+    data = json_body()
+    name = data.get('name', '')
+    mount_path = data.get('mount_path', '')
+    media_type = data.get('media_type', 'External HDD')
+    portable = data.get('portable', True)
+    write_marker = data.get('write_marker', True)
+    size_bytes = data.get('size_bytes', data.get('size', 0))
+    media_id = data.get('media_id', '')
+    notes = data.get('notes', '')
+
+    if not isinstance(name, str) or not name.strip():
+        return jsonify({'error': 'name must be a non-empty string'}), 400
+    if not isinstance(mount_path, str):
+        return jsonify({'error': 'mount_path must be a string'}), 400
+    if not isinstance(portable, bool) or not isinstance(write_marker, bool):
+        return jsonify({'error': 'portable and write_marker must be booleans'}), 400
+    if isinstance(size_bytes, bool):
+        return jsonify({'error': 'size_bytes must be a number'}), 400
+    try:
+        size_bytes = int(size_bytes or 0)
+    except (TypeError, ValueError):
+        return jsonify({'error': 'size_bytes must be an integer'}), 400
+    if size_bytes < 0:
+        return jsonify({'error': 'size_bytes must be non-negative'}), 400
+
+    host_name = get_system_info().get('host_name', '')
+    try:
+        out = media_mod.register_media(
+            name=name,
+            mount_path=mount_path,
+            media_type=media_type if isinstance(media_type, str) else 'External HDD',
+            portable=portable,
+            write_marker=write_marker,
+            size_bytes=size_bytes,
+            media_id=media_id if isinstance(media_id, str) else '',
+            host_name=host_name,
+            notes=notes if isinstance(notes, str) else '',
+        )
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    except OSError as e:
+        return jsonify({'error': str(e)}), 400
+
+    return jsonify({'success': True, **out})
+
+
+@device_bp.route('/api/v1/media/<media_id>', methods=['DELETE'])
+def remove_storage_media(media_id):
+    """Remove a medium from the global media registry (append-only tombstone)."""
+    try:
+        deleted = media_mod.delete_registered_media(media_id)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    if not deleted:
+        return jsonify({'error': f'Media not found: {media_id}'}), 404
+    return jsonify({'success': True, 'media_id': media_id})

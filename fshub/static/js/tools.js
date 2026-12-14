@@ -8,6 +8,7 @@ const DevicesState = {
 
 const BackupState = {
     previewData: null,
+    previewRequest: null, // JSON of the exact request the visible preview describes
     previewPage: 1,
     previewPerPage: 50,
     taskId: null,
@@ -152,9 +153,58 @@ async function submitAddDevice(event) {
 }
 
 async function loadMediaList() {
-    const { ok, data } = await apiJson('/api/v1/media');
+    const { ok, data } = await apiJson('/api/v1/media/detected');
     if (!ok) return;
-    const media = data.media || [];
+    const media = data.registered || [];
+    const detected = data.detected || [];
+
+    const detBody = document.getElementById('detected-media-tbody');
+    if (detBody) {
+        detBody.innerHTML = '';
+        const interesting = detected.filter((v) => !v.is_system_root);
+        if (!interesting.length) {
+            const row = document.createElement('tr');
+            const cell = createTextCell('No external/non-system mounted volumes detected.', 'text-muted');
+            cell.colSpan = 5;
+            row.appendChild(cell);
+            detBody.appendChild(row);
+        } else {
+            interesting.forEach((v) => {
+                const row = document.createElement('tr');
+                const mcell = createTextCell(v.mount_path || '', 'path-cell');
+                mcell.title = v.mount_path || '';
+                row.appendChild(mcell);
+                row.appendChild(createTextCell(`${v.label || ''} (${v.fs_type || '?'})`));
+                row.appendChild(createTextCell(v.size_bytes ? formatBytes(v.size_bytes) : '—'));
+                const fpCell = createTextCell(v.volume_fingerprint || v.partuuid || v.fs_uuid || '—', 'small');
+                fpCell.title = `PARTUUID: ${v.partuuid || '-'} | FSUUID: ${v.fs_uuid || '-'}`;
+                row.appendChild(fpCell);
+
+                const stCell = document.createElement('td');
+                if (v.registered_media_id) {
+                    const badge = document.createElement('span');
+                    badge.className = v.warning ? 'badge text-bg-warning' : 'badge text-bg-success';
+                    badge.textContent = `${v.registered_name} (${v.match_method})`;
+                    if (v.warning) badge.title = v.warning;
+                    stCell.appendChild(badge);
+                } else {
+                    const btn = document.createElement('button');
+                    btn.className = 'btn btn-sm btn-outline-primary';
+                    btn.type = 'button';
+                    btn.textContent = 'Use';
+                    btn.addEventListener('click', () => {
+                        document.getElementById('media-name').value = v.label || 'External-Disk';
+                        document.getElementById('media-mount-path').value = v.mount_path || '';
+                        document.getElementById('media-type').value = 'External HDD';
+                        document.getElementById('media-name').focus();
+                    });
+                    stCell.appendChild(btn);
+                }
+                row.appendChild(stCell);
+                detBody.appendChild(row);
+            });
+        }
+    }
 
     const tbody = document.getElementById('media-tbody');
     if (tbody) {
@@ -170,12 +220,49 @@ async function loadMediaList() {
                 const row = document.createElement('tr');
                 row.appendChild(createTextCell(m.name || ''));
                 row.appendChild(createTextCell(m.media_type || 'Disk'));
-                row.appendChild(createTextCell(m.host_name || 'portable'));
-                row.appendChild(createTextCell(m.size ? formatBytes(m.size) : '—'));
-                row.appendChild(createTextCell(m.created_at ? formatTimestamp(m.created_at) : '—'));
+
+                const onlineCell = document.createElement('td');
+                if (m.online) {
+                    const badge = document.createElement('span');
+                    badge.className = 'badge text-bg-success me-1';
+                    badge.textContent = 'Online';
+                    onlineCell.appendChild(badge);
+                    const mp = document.createElement('span');
+                    mp.className = 'small';
+                    mp.textContent = m.mount_path || '';
+                    onlineCell.appendChild(mp);
+                } else {
+                    const badge = document.createElement('span');
+                    badge.className = 'badge text-bg-secondary';
+                    badge.textContent = 'Offline';
+                    onlineCell.appendChild(badge);
+                }
+                row.appendChild(onlineCell);
+
+                const idCell = createTextCell(m.volume_fingerprint || m.media_id || '—', 'small');
+                idCell.title = `media_id: ${m.media_id || ''} | PARTUUID: ${m.partuuid || '-'} | FSUUID: ${m.fs_uuid || '-'}`;
+                row.appendChild(idCell);
+
+                row.appendChild(createTextCell(m.size_bytes || m.size ? formatBytes(m.size_bytes || m.size) : '—'));
                 tbody.appendChild(row);
             });
         }
+    }
+
+    // Media without a volume fingerprint or anchor (e.g. registered by older
+    // versions) can be bound to a disk while keeping their id.
+    const bindSel = document.getElementById('media-bind-existing');
+    if (bindSel) {
+        const prev = bindSel.value;
+        bindSel.innerHTML = '<option value="">Register as a new medium</option>';
+        media.filter((m) => m.media_id && !m.volume_fingerprint && !m.has_marker).forEach((m) => {
+            const opt = document.createElement('option');
+            opt.value = m.media_id;
+            opt.dataset.mediaName = m.name || '';
+            opt.textContent = `Bind to existing unbound medium: ${m.name || m.media_id}`;
+            bindSel.appendChild(opt);
+        });
+        if (prev) bindSel.value = prev;
     }
 
     const scanMediaSel = document.getElementById('scan-media-select');
@@ -186,45 +273,79 @@ async function loadMediaList() {
             const opt = document.createElement('option');
             opt.value = m.media_id || m.name;
             opt.dataset.mediaName = m.name;
-            opt.textContent = `${m.name} (${m.media_type || 'Disk'})`;
+            opt.dataset.mountPath = m.mount_path || '';
+            opt.textContent = `${m.name} (${m.online ? `Online: ${m.mount_path}` : 'Offline'})`;
             scanMediaSel.appendChild(opt);
         });
         if (prev) scanMediaSel.value = prev;
+    }
+
+    const backupMediaSel = document.getElementById('backup-target-media-select');
+    if (backupMediaSel) {
+        const prev = backupMediaSel.value;
+        backupMediaSel.innerHTML = '<option value="">(Use local path below)</option>';
+        media.forEach((m) => {
+            const opt = document.createElement('option');
+            opt.value = m.media_id;
+            opt.dataset.mediaName = m.name;
+            opt.textContent = `${m.name} (${m.online ? `Online: ${m.mount_path}` : 'Offline'})`;
+            opt.disabled = !m.online;
+            backupMediaSel.appendChild(opt);
+        });
+        if (prev) backupMediaSel.value = prev;
     }
 }
 
 async function addStorageMedia(event) {
     event.preventDefault();
     const name = document.getElementById('media-name').value.trim();
+    const mountPath = (document.getElementById('media-mount-path')?.value || '').trim();
     const mediaType = document.getElementById('media-type').value;
     const sizeGb = Number(document.getElementById('media-size-gb').value || 0);
+    const writeMarker = document.getElementById('media-write-marker')?.checked ?? true;
     if (!name) {
         alert('Media name is required');
         return;
     }
-    const host = DevicesState.currentDeviceInfo?.host_name || 'portable';
-    const existing = await apiJson(`/api/v1/device/${encodeURIComponent(host)}/media`);
-    const list = (existing.ok && Array.isArray(existing.data.media)) ? existing.data.media : [];
-    list.push({
-        media_id: `media_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
-        name,
-        media_type: mediaType,
-        host_name: host,
-        size: sizeGb > 0 ? Math.round(sizeGb * 1024 * 1024 * 1024) : 0,
-        created_at: Math.floor(Date.now() / 1000),
-    });
 
-    const { ok, data } = await apiJson(`/api/v1/device/${encodeURIComponent(host)}/media`, {
+    const payload = {
+        name,
+        mount_path: mountPath,
+        media_type: mediaType,
+        portable: mediaType !== 'Internal Disk',
+        write_marker: writeMarker,
+        size_bytes: sizeGb > 0 ? Math.round(sizeGb * 1024 * 1024 * 1024) : 0,
+    };
+
+    const bindSel = document.getElementById('media-bind-existing');
+    const bindId = bindSel ? bindSel.value : '';
+    if (bindId) {
+        payload.media_id = bindId;
+    } else if (mountPath && bindSel && bindSel.options.length > 1) {
+        const proceed = confirm(
+            'Some media registered earlier have no volume binding yet. If this disk is one of them, '
+            + 'choose it under "Bind to existing" instead; registering it as new makes its old and '
+            + 'new scans count as two separate locations.\n\nRegister as a new medium anyway?',
+        );
+        if (!proceed) return;
+    }
+
+    const { ok, data } = await apiJson('/api/v1/media/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ media: list }),
+        body: JSON.stringify(payload),
     });
     if (!ok) {
-        alert('Failed to save media: ' + (data.error || 'Unknown error'));
+        alert('Failed to register media: ' + (data.error || 'Unknown error'));
         return;
     }
+    if (data.marker_error) {
+        alert(`Media registered (${data.media.media_id}), but anchor file could not be written: ${data.marker_error}`);
+    }
     document.getElementById('media-name').value = '';
+    if (document.getElementById('media-mount-path')) document.getElementById('media-mount-path').value = '';
     document.getElementById('media-size-gb').value = '';
+    if (bindSel) bindSel.value = '';
     await loadMediaList();
 }
 
@@ -726,14 +847,27 @@ async function runRetirementAudit() {
 
 function _backupPayload(backupTypeParam, dryRun) {
     const snapshot = document.getElementById('backup-snapshot-select').value || FSHUB.currentSnapshot;
+    const targetMediaSel = document.getElementById('backup-target-media-select');
+    const targetMediaId = (backupTypeParam === 'folder' && targetMediaSel) ? targetMediaSel.value : '';
+    const folderInput = document.getElementById('backup-folder-path').value.trim();
     const targetPath = backupTypeParam === 'zip'
         ? document.getElementById('backup-zip-path').value.trim()
-        : document.getElementById('backup-folder-path').value.trim();
+        : (targetMediaId ? '' : folderInput);
     const filterIn = Array.from(document.getElementById('backup-filter-in-select').selectedOptions).map((o) => o.value);
     const filterOut = Array.from(document.getElementById('backup-filter-out-select').selectedOptions).map((o) => o.value);
     const parsedCompress = parseInt(document.getElementById('backup-zip-compress').value, 10);
     const parsedMaxMb = parseInt(document.getElementById('max-zip-size').value, 10);
-    return {
+    const mode = (backupTypeParam === 'folder' && document.getElementById('backup-folder-mode'))
+        ? document.getElementById('backup-folder-mode').value
+        : 'copy';
+    const explicitRaw = (backupTypeParam === 'folder' && document.getElementById('backup-explicit-paths'))
+        ? document.getElementById('backup-explicit-paths').value.trim()
+        : '';
+    const explicitPaths = explicitRaw
+        ? explicitRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+        : null;
+
+    const payload = {
         snapshot_filename: snapshot,
         target_path: targetPath,
         filter_in: filterIn,
@@ -741,17 +875,28 @@ function _backupPayload(backupTypeParam, dryRun) {
         compress_level: Number.isNaN(parsedCompress) ? 6 : parsedCompress,
         max_file_size: (Number.isNaN(parsedMaxMb) ? 100 : parsedMaxMb) * 1024 * 1024,
         backup_name: document.getElementById('backup-name').value.trim() || 'backup',
-        backup_target_name: document.getElementById('backup-target-name').value.trim() || 'backup_target',
+        backup_target_name: document.getElementById('backup-target-name').value.trim() || '',
         skip_existing_replicas: document.getElementById('backup-skip-replicas').checked,
+        mode,
         dry_run: dryRun,
     };
+    if (targetMediaId) {
+        payload.target_media_id = targetMediaId;
+        payload.target_subpath = folderInput;
+    }
+    if (explicitPaths && explicitPaths.length) {
+        payload.paths = explicitPaths;
+    }
+    return payload;
 }
 
 async function performBackupDryRun(backupTypeParam) {
     BackupState.type = backupTypeParam;
     const payload = _backupPayload(backupTypeParam, true);
-    if (!payload.snapshot_filename || !payload.target_path) {
-        alert('Please select a snapshot and specify a target path.');
+    const hasSource = Boolean(payload.snapshot_filename || (payload.paths && payload.paths.length));
+    const hasTarget = Boolean(payload.target_path || payload.target_media_id);
+    if (!hasSource || !hasTarget) {
+        alert('Please select a source (snapshot or explicit paths) and specify a target path or portable media.');
         return;
     }
 
@@ -765,9 +910,14 @@ async function performBackupDryRun(backupTypeParam) {
         return;
     }
     BackupState.previewData = data.files_to_backup || [];
+    BackupState.previewRequest = JSON.stringify({ ...payload, dry_run: false });
     BackupState.previewPage = 1;
+    const modeLabel = payload.mode === 'move' ? 'MOVED (source deleted after verified write)' : 'copied';
     document.getElementById('backup-preview-summary').textContent =
-        `${data.files_found} file(s) will be backed up` +
+        `${data.files_found} file(s)` +
+        (data.total_bytes ? ` (${formatBytes(data.total_bytes)})` : '') +
+        ` will be ${modeLabel}` +
+        (data.target_path ? ` → ${data.target_path}` : '') +
         (data.skipped_duplicates ? ` (${data.skipped_duplicates} already replicated elsewhere — skipped)` : '');
     document.getElementById('backup-preview').style.display = 'block';
     renderBackupPreviewTable();
@@ -806,6 +956,16 @@ function renderBackupPreviewTable() {
 
 async function confirmAndStartBackup() {
     const payload = _backupPayload(BackupState.type, false);
+    // Only run what was previewed: e.g. previewing Copy and then switching the
+    // mode to Move must not delete sources under a preview that said "copied".
+    if (JSON.stringify(payload) !== BackupState.previewRequest) {
+        alert('Backup settings changed after the preview. Please preview again before starting.');
+        document.getElementById('backup-preview').style.display = 'none';
+        BackupState.previewData = null;
+        BackupState.previewRequest = null;
+        return;
+    }
+    BackupState.previewRequest = null;
     document.getElementById('backup-preview').style.display = 'none';
     document.getElementById('backup-progress').style.display = 'block';
     document.getElementById('backup-progress-bar').style.width = '0%';
@@ -897,6 +1057,25 @@ function initOtherTabs() {
         document.getElementById('add-device-section').style.display = 'none';
     });
     document.getElementById('add-media-form').addEventListener('submit', addStorageMedia);
+    document.getElementById('media-bind-existing')?.addEventListener('change', (e) => {
+        const opt = e.target.selectedOptions[0];
+        const nameInput = document.getElementById('media-name');
+        if (opt && opt.value && nameInput && !nameInput.value.trim()) {
+            nameInput.value = opt.dataset.mediaName || '';
+        }
+    });
+    const mediaRefreshBtn = document.getElementById('media-refresh-btn');
+    if (mediaRefreshBtn) {
+        mediaRefreshBtn.addEventListener('click', loadMediaList);
+    }
+    const scanMediaSel = document.getElementById('scan-media-select');
+    if (scanMediaSel) {
+        scanMediaSel.addEventListener('change', () => {
+            const opt = scanMediaSel.options[scanMediaSel.selectedIndex];
+            const mp = opt?.dataset?.mountPath || '';
+            if (mp) document.getElementById('scan-path').value = mp;
+        });
+    }
 
     // Search
     document.getElementById('search-btn').addEventListener('click', performSearch);
@@ -949,6 +1128,7 @@ function initOtherTabs() {
     document.getElementById('cancel-preview').addEventListener('click', () => {
         document.getElementById('backup-preview').style.display = 'none';
         BackupState.previewData = null;
+        BackupState.previewRequest = null;
     });
     document.getElementById('stop-backup').addEventListener('click', stopBackup);
     document.getElementById('backup-tab').addEventListener('shown.bs.tab', () => {

@@ -9,6 +9,7 @@ from datetime import datetime
 
 from flask import Blueprint, jsonify, request
 
+from .. import media as media_mod
 from ..config import get_config
 from ..scan_logs import (
     MAX_REPORTED_ERRORS,
@@ -60,9 +61,12 @@ def start_scan():
     use_index = data.get('use_index', False)
     media_id = data.get('media_id', '')
     media_name = data.get('media_name', '')
+    skip_portable_mounts = data.get('skip_portable_mounts', True)
 
     if not isinstance(use_index, bool):
         return jsonify({'error': 'use_index must be a boolean'}), 400
+    if not isinstance(skip_portable_mounts, bool):
+        return jsonify({'error': 'skip_portable_mounts must be a boolean'}), 400
 
     if not isinstance(skip_paths, list) or not all(
             isinstance(path, str) and path for path in skip_paths):
@@ -73,6 +77,31 @@ def start_scan():
 
     if not isinstance(media_id, str) or not isinstance(media_name, str):
         return jsonify({'error': 'media_id and media_name must be strings'}), 400
+
+    # Allow scanning a registered portable medium by media_id, and require
+    # scanning from its registered mount root so portable paths stay consistent.
+    if media_id:
+        reg_media = media_mod.get_media_by_id(media_id)
+        if not media_name and reg_media:
+            media_name = reg_media.get('name', '')
+        # Bound media are scanned from their mount root into portable snapshots;
+        # unbound/legacy media are plain host scans tagged with the media id.
+        if media_mod.has_portable_binding(reg_media):
+            resolved_mount = media_mod.resolve_media_mount_path(media_id)
+            if not resolved_mount:
+                return jsonify({'error': f"Portable media '{media_name or media_id}' is currently offline"}), 400
+            if not scan_path:
+                scan_path = resolved_mount
+            else:
+                norm_scan = os.path.normcase(os.path.realpath(scan_path)).rstrip(os.sep) or os.sep
+                norm_mount = os.path.normcase(os.path.realpath(resolved_mount)).rstrip(os.sep) or os.sep
+                if norm_scan != norm_mount:
+                    return jsonify({
+                        'error': (
+                            f"Portable media '{media_name or media_id}' must be scanned from "
+                            f"its mount root ({resolved_mount}), not a subdirectory ({scan_path})"
+                        ),
+                    }), 400
 
     is_windows_root = platform.system() == 'Windows' and scan_path == '/'
     if not is_windows_root and (not scan_path or not os.path.isdir(scan_path)):
@@ -117,6 +146,7 @@ def start_scan():
                     live_tree=live_tree,
                     media_id=media_id,
                     media_name=media_name,
+                    skip_portable_mounts=skip_portable_mounts,
                 )
             except Exception as e:  # noqa: BLE001 - surfaced to the caller below
                 traceback.print_exc()

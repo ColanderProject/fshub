@@ -26,12 +26,14 @@ from .utils import (
     UnsafePathError,
     encode_name_component,
     format_bytes,
+    fsync_dir,
+    get_machine_id,
     join_snapshot_path,
     safe_join,
     snapshot_dirname,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 _write_lock = threading.RLock()
 _index_progress_lock = threading.Lock()
@@ -44,7 +46,42 @@ HASH_PREFIX = 'hashes_'
 HASH_SUFFIX = '.jsonl.gz'
 GROUP_RULE_PREFIX = 'rules_'
 GROUP_RULE_SUFFIX = '.jl'
+LEDGER_PREFIX = 'ledger_'
+LEDGER_SUFFIX = '.jl'
 BATCH_SIZE = 2000
+
+
+def owner_key_for_snapshot(device_id, media_id=''):
+    """Return the canonical storage-owner key for a snapshot.
+
+    Portable media snapshots are owned globally by ``media:<media_id>`` so
+    scanning or hashing the same removable disk on different hosts shares one
+    active snapshot slot, one hash cache, and one replica location.
+    """
+    if media_id:
+        return f'media:{media_id}'
+    return device_id or 'unknown'
+
+
+def hash_owner_for_snapshot(device_id, media_id='', os_name=''):
+    """Return the hash-cache namespace for a snapshot's paths.
+
+    Hash records are keyed by path, and a path is only unique within the
+    namespace it was recorded in: media-relative paths of a ``Portable``
+    snapshot belong to the medium, while absolute host paths -- including
+    media scanned before they had a portable binding -- stay under the device
+    that scanned them, exactly as before portable media existed.
+    """
+    if media_id and os_name == 'Portable':
+        return f'media:{media_id}'
+    return device_id or 'unknown'
+
+
+def snapshot_hash_owner(meta):
+    """Hash-cache namespace of an indexed snapshot's ``meta`` row."""
+    return meta.get('hash_owner') or hash_owner_for_snapshot(
+        meta.get('device_id', ''), meta.get('media_id', ''), meta.get('os_name', ''),
+    )
 
 
 def parse_snapshot_filename_meta(snapshot_filename):
@@ -111,6 +148,7 @@ def init_db():
                     DROP TABLE IF EXISTS snapshots;
                     DROP TABLE IF EXISTS file_hashes;
                     DROP TABLE IF EXISTS backup_copies;
+                    DROP TABLE IF EXISTS ledger_events;
                     DROP TABLE IF EXISTS group_rules;
                     DROP TABLE IF EXISTS synced_sources;
                 ''')
@@ -118,6 +156,8 @@ def init_db():
                     CREATE TABLE snapshots (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         filename TEXT NOT NULL UNIQUE,
+                        owner_key TEXT NOT NULL DEFAULT '',
+                        hash_owner TEXT NOT NULL DEFAULT '',
                         device_id TEXT NOT NULL,
                         device_name TEXT NOT NULL,
                         media_id TEXT NOT NULL DEFAULT '',
@@ -137,6 +177,7 @@ def init_db():
                         is_active INTEGER DEFAULT 0,
                         indexed_at INTEGER DEFAULT 0
                     );
+                    CREATE INDEX idx_snapshots_owner ON snapshots(owner_key, is_active);
 
                     CREATE TABLE dirs (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -202,12 +243,15 @@ def init_db():
                         run_id TEXT NOT NULL,
                         backup_name TEXT NOT NULL,
                         target_name TEXT NOT NULL,
+                        target_media_id TEXT NOT NULL DEFAULT '',
+                        target_owner_key TEXT NOT NULL DEFAULT '',
                         target_path TEXT NOT NULL,
                         backup_type TEXT NOT NULL,
                         source_device_id TEXT NOT NULL DEFAULT '',
                         source_snapshot TEXT NOT NULL DEFAULT '',
                         src_path TEXT NOT NULL,
                         dest_path TEXT NOT NULL,
+                        dest_rel_path TEXT NOT NULL DEFAULT '',
                         size INTEGER NOT NULL DEFAULT 0,
                         file_hash TEXT,
                         algorithm TEXT NOT NULL DEFAULT 'sha256',
@@ -215,6 +259,30 @@ def init_db():
                     );
                     CREATE INDEX idx_backups_hash ON backup_copies(file_hash);
                     CREATE INDEX idx_backups_run ON backup_copies(run_id);
+
+                    CREATE TABLE ledger_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        event_id TEXT NOT NULL UNIQUE,
+                        timestamp INTEGER NOT NULL,
+                        action TEXT NOT NULL,
+                        owner_key TEXT NOT NULL,
+                        owner_type TEXT NOT NULL,
+                        owner_id TEXT NOT NULL,
+                        owner_name TEXT NOT NULL DEFAULT '',
+                        path TEXT NOT NULL,
+                        size INTEGER NOT NULL DEFAULT 0,
+                        mtime INTEGER NOT NULL DEFAULT 0,
+                        file_hash TEXT,
+                        algorithm TEXT NOT NULL DEFAULT 'sha256',
+                        run_id TEXT NOT NULL DEFAULT '',
+                        related_owner_key TEXT NOT NULL DEFAULT '',
+                        related_path TEXT NOT NULL DEFAULT '',
+                        base_snapshot TEXT NOT NULL DEFAULT '',
+                        writer TEXT NOT NULL DEFAULT '',
+                        seq INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE INDEX idx_ledger_hash ON ledger_events(algorithm, file_hash);
+                    CREATE INDEX idx_ledger_owner_path ON ledger_events(owner_key, path, timestamp);
 
                     CREATE TABLE group_rules (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -425,21 +493,26 @@ def compute_snapshot_aggregates(records, snapshot_os=None):
 
 
 def refresh_active_snapshots(con=None):
-    """Ensure the newest snapshot per (device_id, media_id) is marked active."""
+    """Ensure the newest snapshot per storage owner is marked active.
+
+    Portable media snapshots share ``owner_key = 'media:<media_id>'`` across
+    hosts, so scanning the same USB drive on another machine supersedes its
+    previous snapshot rather than creating a duplicate location.
+    """
     close_after = con is None
     if con is None:
         init_db()
         con = _connect()
     try:
         rows = con.execute('''
-            SELECT id, device_id, media_id, scan_finish, file_mtime
+            SELECT id, owner_key, device_id, media_id, scan_finish, file_mtime
             FROM snapshots
             ORDER BY scan_finish DESC, file_mtime DESC, id DESC
         ''').fetchall()
         active_ids = set()
         seen_keys = set()
         for row in rows:
-            key = (row['device_id'], row['media_id'])
+            key = row['owner_key'] or owner_key_for_snapshot(row['device_id'], row['media_id'])
             if key not in seen_keys:
                 seen_keys.add(key)
                 active_ids.add(row['id'])
@@ -458,20 +531,21 @@ def refresh_active_snapshots(con=None):
 
 
 def set_active_snapshot(snapshot_filename):
-    """Explicitly mark one snapshot active for its (device_id, media_id)."""
+    """Explicitly mark one snapshot active for its storage owner."""
     init_db()
     with _write_lock:
         con = _connect()
         try:
             row = con.execute(
-                'SELECT id, device_id, media_id FROM snapshots WHERE filename = ?',
+                'SELECT id, owner_key, device_id, media_id FROM snapshots WHERE filename = ?',
                 (snapshot_filename,),
             ).fetchone()
             if row is None:
                 return False
+            owner_key = row['owner_key'] or owner_key_for_snapshot(row['device_id'], row['media_id'])
             con.execute(
-                'UPDATE snapshots SET is_active = 0 WHERE device_id = ? AND media_id = ?',
-                (row['device_id'], row['media_id']),
+                'UPDATE snapshots SET is_active = 0 WHERE owner_key = ?',
+                (owner_key,),
             )
             con.execute('UPDATE snapshots SET is_active = 1 WHERE id = ?', (row['id'],))
             con.commit()
@@ -503,6 +577,8 @@ def index_snapshot_records(snapshot_filename, records, file_mtime=0, file_size=0
     device_name = root.get('device_name') or root.get('host_name') or device_id
     media_id = root.get('media_id') or ''
     media_name = root.get('media_name') or ''
+    owner_key = owner_key_for_snapshot(device_id, media_id)
+    hash_owner = hash_owner_for_snapshot(device_id, media_id, snapshot_os)
     root_path = root.get('p') or '/'
     ts_from_name, _ = parse_snapshot_filename_meta(snapshot_filename)
     scan_start = int(root.get('start_scan_time') or ts_from_name or 0)
@@ -533,14 +609,14 @@ def index_snapshot_records(snapshot_filename, records, file_mtime=0, file_size=0
             con.execute('DELETE FROM snapshots WHERE filename = ?', (snapshot_filename,))
             cur = con.execute('''
                 INSERT INTO snapshots (
-                    filename, device_id, device_name, media_id, media_name,
+                    filename, owner_key, hash_owner, device_id, device_name, media_id, media_name,
                     os_name, root_path, scan_start, scan_finish,
                     file_mtime, file_size, dir_count, file_count,
                     total_size, local_file_count, local_size, unique_local_size,
                     indexed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
-                snapshot_filename, device_id, device_name, media_id, media_name,
+                snapshot_filename, owner_key, hash_owner, device_id, device_name, media_id, media_name,
                 snapshot_os, root_path, scan_start, scan_finish,
                 file_mtime, file_size, total_dirs, total_files,
                 total_size, local_files, local_size, unique_local_size,
@@ -804,7 +880,7 @@ def list_dir_children(snapshot_id, dir_path):
                FROM files f
                LEFT JOIN snapshots s ON s.id = f.snapshot_id
                LEFT JOIN file_hashes h
-                 ON h.device_id = s.device_id
+                 ON h.device_id = s.hash_owner
                 AND h.full_path = f.full_path
                 AND h.size = f.size
                 AND h.mtime = COALESCE(f.mtime, 0)
@@ -1154,6 +1230,9 @@ def append_hash_records(device_id, entries):
     now = int(time.time())
 
     with _write_lock:
+        # Import any remote/synced hash records already on disk before appending
+        # and advancing the file watermark so remote entries are never skipped.
+        sync_hashes_from_disk()
         with gzip.open(log_path, 'at', encoding='utf-8') as f:
             for item in entries:
                 rec = {
@@ -1379,34 +1458,48 @@ def sync_backups_from_disk():
             for _ts, _mtime, name, st, meta, rows in parsed:
                 run_id = meta.get('run_id') or name
                 backup_type = meta.get('backup_type', 'folder')
+                target_media_id = meta.get('target_media_id', '')
                 if rows:
                     if backup_type == 'folder':
                         # Overwriting a folder destination invalidates any older
                         # content previously stored at the same path.
                         for r in rows:
                             dest = r.get('dest_path', '')
-                            if dest:
+                            dest_rel = r.get('dest_rel_path', '')
+                            if target_media_id and dest_rel:
+                                # Also invalidate records written to the same absolute
+                                # path before the disk was registered as a medium.
+                                con.execute(
+                                    "DELETE FROM backup_copies WHERE backup_type = 'folder' "
+                                    "AND ((target_media_id = ? AND dest_rel_path = ?) "
+                                    "OR (? != '' AND dest_path = ?))",
+                                    (target_media_id, dest_rel, dest, dest),
+                                )
+                            elif dest:
                                 con.execute(
                                     "DELETE FROM backup_copies WHERE backup_type = 'folder' AND dest_path = ?",
                                     (dest,),
                                 )
                     con.executemany('''
                         INSERT INTO backup_copies (
-                            run_id, backup_name, target_name, target_path, backup_type,
-                            source_device_id, source_snapshot, src_path, dest_path,
-                            size, file_hash, algorithm, backed_up_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            run_id, backup_name, target_name, target_media_id, target_owner_key,
+                            target_path, backup_type, source_device_id, source_snapshot, src_path,
+                            dest_path, dest_rel_path, size, file_hash, algorithm, backed_up_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ''', [
                         (
                             run_id,
                             meta.get('backup_name', 'backup'),
                             meta.get('backup_target_name', 'backup_target'),
+                            target_media_id,
+                            meta.get('target_owner_key', ''),
                             meta.get('target_path', ''),
                             backup_type,
                             meta.get('source_device_id', ''),
                             meta.get('snapshot', ''),
                             r.get('src_path', ''),
                             r.get('dest_path', ''),
+                            r.get('dest_rel_path', ''),
                             int(r.get('filesize') or 0),
                             r.get('file_hash'),
                             r.get('algorithm', 'sha256'),
@@ -1425,11 +1518,336 @@ def sync_backups_from_disk():
             con.close()
 
 
+# --- Global replica ledger (append-only transfer / move events) -------------
+
+def _ledger_file(owner_key):
+    encoded = encode_name_component(owner_key or 'global', what='owner_key')
+    return safe_join(
+        get_config().ledger_dir,
+        f'{LEDGER_PREFIX}{encoded}{LEDGER_SUFFIX}',
+        what='owner_key',
+    )
+
+
+_ledger_seq_last = {}  # (index db path, writer) -> last allocated sequence
+
+
+def _next_ledger_seq(con, writer):
+    """Strictly increasing sequence for ``writer``; call with ``_write_lock`` held.
+
+    Continues from the writer's highest recorded sequence, so it keeps increasing
+    across restarts even if the wall clock was corrected backwards meanwhile.
+    """
+    key = (get_config().index_db_path, writer)
+    last = _ledger_seq_last.get(key)
+    if last is None:
+        row = con.execute('SELECT MAX(seq) FROM ledger_events WHERE writer = ?', (writer,)).fetchone()
+        last = int(row[0] or 0)
+    seq = max(time.time_ns(), last + 1)
+    _ledger_seq_last[key] = seq
+    return seq
+
+
+def append_ledger_events(owner_key, events, durable=False):
+    """Append replica lifecycle events (``add`` / ``remove``) to synced JSONL & SQLite.
+
+    Events keep global replica accounting accurate immediately after a copy or
+    move without requiring a full rescan of either the host or removable disk.
+    With ``durable`` the JSONL log (the source of truth; SQLite is a rebuildable
+    cache) is fsynced before returning, and failures propagate to the caller.
+    """
+    if not events:
+        return
+    init_db()
+    os.makedirs(get_config().ledger_dir, exist_ok=True)
+    log_path = _ledger_file(owner_key)
+    now = int(time.time())
+    writer = get_machine_id()
+
+    normalized = []
+    for ev in events:
+        eid = ev.get('event_id') or f'ev_{now}_{os.urandom(6).hex()}'
+        normalized.append({
+            'event_id': eid,
+            'timestamp': int(ev.get('timestamp') or now),
+            'action': ev['action'],  # 'add' or 'remove'
+            'owner_key': ev['owner_key'],
+            'owner_type': ev['owner_type'],  # 'device' or 'media'
+            'owner_id': ev['owner_id'],
+            'owner_name': ev.get('owner_name', ''),
+            'path': ev['path'],
+            'size': int(ev.get('size') or 0),
+            'mtime': int(ev.get('mtime') or 0),
+            'file_hash': ev.get('file_hash'),
+            'algorithm': ev.get('algorithm', 'sha256'),
+            'run_id': ev.get('run_id', ''),
+            'related_owner_key': ev.get('related_owner_key', ''),
+            'related_path': ev.get('related_path', ''),
+            'base_snapshot': ev.get('base_snapshot', ''),
+            # Orders events of one writer reliably; events of different writers
+            # are never ordered against each other (see _LedgerView).
+            'writer': ev.get('writer') or writer,
+            'seq': int(ev.get('seq') or 0),  # allocated below, under the lock
+        })
+
+    with _write_lock:
+        # Import any remote/synced ledger events already on disk before appending
+        # and advancing the file watermark so remote events are never skipped.
+        sync_ledger_from_disk()
+        con = _connect()
+        try:
+            for item in normalized:
+                if not item['seq']:
+                    item['seq'] = _next_ledger_seq(con, item['writer'])
+
+            is_new_file = not os.path.exists(log_path)
+            with open(log_path, 'a', encoding='utf-8') as f:
+                for item in normalized:
+                    f.write(json.dumps(item, ensure_ascii=False) + '\n')
+                f.flush()
+                if durable:
+                    os.fsync(f.fileno())
+            if durable and is_new_file:
+                fsync_dir(os.path.dirname(log_path))
+
+            con.executemany('''
+                INSERT OR IGNORE INTO ledger_events (
+                    event_id, timestamp, action, owner_key, owner_type, owner_id,
+                    owner_name, path, size, mtime, file_hash, algorithm,
+                    run_id, related_owner_key, related_path, base_snapshot, writer, seq
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', [
+                (
+                    e['event_id'], e['timestamp'], e['action'], e['owner_key'],
+                    e['owner_type'], e['owner_id'], e['owner_name'], e['path'],
+                    e['size'], e['mtime'], e['file_hash'], e['algorithm'],
+                    e['run_id'], e['related_owner_key'], e['related_path'],
+                    e['base_snapshot'], e['writer'], e['seq'],
+                )
+                for e in normalized
+            ])
+            st = os.stat(log_path)
+            con.execute('''
+                INSERT INTO synced_sources (source_key, mtime, size)
+                VALUES (?, ?, ?)
+                ON CONFLICT(source_key) DO UPDATE SET mtime=excluded.mtime, size=excluded.size
+            ''', (f'ledger:{os.path.basename(log_path)}', st.st_mtime, st.st_size))
+            con.commit()
+        finally:
+            con.close()
+
+
+def sync_ledger_from_disk():
+    """Ingest ``ledger/ledger_*.jl`` files into SQLite ``ledger_events``."""
+    init_db()
+    ledger_dir = get_config().ledger_dir
+    try:
+        names = sorted(
+            n for n in os.listdir(ledger_dir)
+            if n.startswith(LEDGER_PREFIX) and n.endswith(LEDGER_SUFFIX)
+        )
+    except OSError:
+        return
+
+    with _write_lock:
+        con = _connect()
+        try:
+            for name in names:
+                full = os.path.join(ledger_dir, name)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                key = f'ledger:{name}'
+                prev = con.execute(
+                    'SELECT mtime, size FROM synced_sources WHERE source_key = ?',
+                    (key,),
+                ).fetchone()
+                if prev and prev['mtime'] == st.st_mtime and prev['size'] == st.st_size:
+                    continue
+
+                batch = []
+                try:
+                    with open(full, 'r', encoding='utf-8') as f:
+                        for line in f:
+                            if not line.strip():
+                                continue
+                            try:
+                                e = json.loads(line)
+                            except ValueError:
+                                continue
+                            if not isinstance(e, dict) or not e.get('event_id') or not e.get('owner_key'):
+                                continue
+                            batch.append((
+                                e['event_id'],
+                                int(e.get('timestamp') or 0),
+                                e.get('action', 'add'),
+                                e['owner_key'],
+                                e.get('owner_type', 'device'),
+                                e.get('owner_id', ''),
+                                e.get('owner_name', ''),
+                                e.get('path', ''),
+                                int(e.get('size') or 0),
+                                int(e.get('mtime') or 0),
+                                e.get('file_hash'),
+                                e.get('algorithm', 'sha256'),
+                                e.get('run_id', ''),
+                                e.get('related_owner_key', ''),
+                                e.get('related_path', ''),
+                                e.get('base_snapshot', ''),
+                                e.get('writer', ''),
+                                int(e.get('seq') or 0),
+                            ))
+                except OSError:
+                    continue
+                if batch:
+                    con.executemany('''
+                        INSERT OR IGNORE INTO ledger_events (
+                            event_id, timestamp, action, owner_key, owner_type, owner_id,
+                            owner_name, path, size, mtime, file_hash, algorithm,
+                            run_id, related_owner_key, related_path, base_snapshot, writer, seq
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ''', batch)
+                con.execute('''
+                    INSERT INTO synced_sources (source_key, mtime, size)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(source_key) DO UPDATE SET mtime=excluded.mtime, size=excluded.size
+                ''', (key, st.st_mtime, st.st_size))
+            con.commit()
+        finally:
+            con.close()
+
+
+def get_active_snapshot_filename(owner_key):
+    """Return the active snapshot filename of ``owner_key`` ('' when none).
+
+    Recorded as ``base_snapshot`` on ledger additions; see ``_LedgerView``.
+    """
+    init_db()
+    con = _connect()
+    try:
+        row = con.execute(
+            'SELECT filename FROM snapshots WHERE owner_key = ? AND is_active = 1 '
+            'ORDER BY id DESC LIMIT 1',
+            (owner_key,),
+        ).fetchone()
+        return row['filename'] if row else ''
+    finally:
+        con.close()
+
+
+# Ledger overlay: identity- and lineage-based, never clock-based.
+#
+# Snapshots are the authoritative picture of a location at scan time; ledger
+# events describe what fshub itself changed afterwards. Ordering events against
+# scans by timestamp breaks under clock skew between machines, 1-second
+# resolution, and scans running while files change. So the overlay never
+# compares clocks, and every ambiguity resolves towards *fewer* replicas:
+# over-counting can make retirement analysis call the last copy redundant,
+# while under-counting only costs an extra backup.
+#
+# * ``remove`` events match by file identity -- location, path, size and either
+#   the hash (same algorithm) or an mtime within LEDGER_MTIME_TOLERANCE. The
+#   matching snapshot row, ledger addition or folder-backup record is the file
+#   that was removed, whatever order the scan and the removal happened in.
+# * ``add`` events carry ``base_snapshot``: the location's active snapshot when
+#   the file was written. An addition counts only while that snapshot is still
+#   active; any newer snapshot of the location is authoritative instead.
+# * Several additions for one path under the same base: if one writer made them
+#   all, its sequence order decides; additions from different writers cannot be
+#   ordered without comparing clocks, so contradicting ones count as nothing.
+LEDGER_MTIME_TOLERANCE = 2  # FAT stores mtimes with 2-second resolution
+
+
+class _LedgerView:
+    """Replica overlay of ``ledger_events`` on top of the active snapshots."""
+
+    def __init__(self, con, algorithm='sha256'):
+        self.algorithm = algorithm
+        self.active = {
+            r['owner_key']: r['filename']
+            for r in con.execute('SELECT owner_key, filename FROM snapshots WHERE is_active = 1')
+        }
+        self._removed = {}
+        adds = {}
+        rows = con.execute(
+            '''SELECT action, owner_key, owner_type, owner_id, owner_name, path,
+                      size, mtime, file_hash, algorithm, run_id, timestamp, base_snapshot,
+                      writer, seq
+               FROM ledger_events ORDER BY id'''
+        )
+        for row in rows:
+            ev = dict(row)
+            ev['size'] = int(ev['size'] or 0)
+            if ev['action'] == 'remove':
+                self._removed.setdefault(
+                    (ev['owner_key'], ev['path'], ev['size']), [],
+                ).append(ev)
+            elif ev['action'] == 'add':
+                if (ev['base_snapshot'] or '') == self.active.get(ev['owner_key'], ''):
+                    adds.setdefault((ev['owner_key'], ev['path']), []).append(ev)
+
+        # (owner_key, path) -> (algorithm, hash) written there after the active
+        # snapshot, or None when contradicting additions make it unknown.
+        self._rewritten = {}
+        # (owner_key, path) -> addition event counted as a live replica.
+        self.additions = {}
+        for loc, evs in adds.items():
+            identities = {(e['algorithm'], e['file_hash'], e['size']) for e in evs}
+            writers = {e['writer'] for e in evs}
+            if len(identities) == 1:
+                ev = evs[-1]
+            elif len(writers) == 1 and '' not in writers:
+                ev = max(evs, key=lambda e: int(e['seq'] or 0))
+            else:
+                self._rewritten[loc] = None
+                continue
+            self._rewritten[loc] = (ev['algorithm'], ev['file_hash'])
+            if (
+                ev['algorithm'] == algorithm and ev['file_hash']
+                and not self.is_removed(loc[0], loc[1], ev['size'], ev['file_hash'], ev['mtime'])
+            ):
+                self.additions[loc] = ev
+
+    def is_removed(self, owner_key, path, size, file_hash=None, mtime=None, algorithm=None):
+        """True when a removal event matches this file's identity."""
+        algorithm = algorithm or self.algorithm
+        for ev in self._removed.get((owner_key, path, int(size or 0)), ()):
+            if file_hash and ev['file_hash'] and ev['algorithm'] == algorithm:
+                if ev['file_hash'] == file_hash:
+                    return True
+                continue  # comparable hashes differ: a different file
+            if mtime is not None and abs(int(mtime) - int(ev['mtime'] or 0)) <= LEDGER_MTIME_TOLERANCE:
+                return True
+        return False
+
+    def snapshot_row_live(self, owner_key, path, size, file_hash, mtime):
+        """True when an active-snapshot row still counts as a replica."""
+        if self.is_removed(owner_key, path, size, file_hash, mtime):
+            return False
+        loc = (owner_key, path)
+        if loc in self._rewritten:
+            # The path was rewritten after this snapshot; the row only stays
+            # valid if the rewrite provably put identical content there.
+            return self._rewritten[loc] == (self.algorithm, file_hash)
+        return True
+
+    def backup_row_live(self, row):
+        """False when a folder-backup destination was later moved away."""
+        if row['backup_type'] != 'folder' or not row['dest_path']:
+            return True
+        owner_key = row['target_owner_key'] or row['source_device_id'] or ''
+        if not owner_key:
+            return True
+        return not self.is_removed(owner_key, row['dest_path'], row['size'], row['file_hash'])
+
+
 def sync_all_auxiliary_sources():
-    """Sync hashes, group rules and backup logs from disk into SQLite."""
+    """Sync hashes, group rules, backup logs, and replica ledger into SQLite."""
     sync_group_rules_from_disk()
     sync_hashes_from_disk()
     sync_backups_from_disk()
+    sync_ledger_from_disk()
 
 
 # --- Analytical queries (Largest files, Diff, Search, Replicas) ------------
@@ -1479,10 +1897,11 @@ def query_largest_files(snapshot_filename, limit=50, offset=0, min_size=0,
             ORDER BY f.size DESC, f.id ASC
         '''
 
+        hash_owner = snapshot_hash_owner(meta)
         if not filter_in and not filter_out:
             rows = con.execute(
                 base_select + ' LIMIT ? OFFSET ?',
-                [meta['device_id'], *params, int(limit) + 1, int(offset)],
+                [hash_owner, *params, int(limit) + 1, int(offset)],
             ).fetchall()
             has_more = len(rows) > limit
             rows = rows[:limit]
@@ -1500,7 +1919,7 @@ def query_largest_files(snapshot_filename, limit=50, offset=0, min_size=0,
         matched = []
         skipped = 0
         total = 0
-        for row in con.execute(base_select, [meta['device_id'], *params]):
+        for row in con.execute(base_select, [hash_owner, *params]):
             fp = row['full_path']
             if filter_out and item_matches_groups(fp, 'f', rules_by_group, filter_out):
                 continue
@@ -1736,13 +2155,13 @@ def search_indexed(query='', snapshots=None, device_ids=None, ext=None,
         sql = f'''
             SELECT f.name, f.dir_path, f.full_path, f.ext, f.size,
                    f.ctime, f.mtime, f.atime, f.cloud_state,
-                   s.filename AS snapshot, s.device_id, s.device_name,
+                   s.filename AS snapshot, s.owner_key, s.device_id, s.device_name,
                    s.media_id, s.media_name, s.os_name,
                    h.full_hash AS sha256
             FROM files f
             JOIN snapshots s ON s.id = f.snapshot_id
             LEFT JOIN file_hashes h
-              ON h.device_id = s.device_id
+              ON h.device_id = s.hash_owner
              AND h.full_path = f.full_path
              AND h.size = f.size
              AND h.mtime = COALESCE(f.mtime, 0)
@@ -1793,18 +2212,20 @@ def search_indexed(query='', snapshots=None, device_ids=None, ext=None,
 
 
 def _replica_counts_for_hashes(con, hashes, algorithm='sha256'):
-    """Return ``{hash: distinct_location_count}`` across active snapshots & backups."""
+    """Return ``{hash: distinct_location_count}`` across active snapshots, ledger, and backups."""
     if not hashes:
         return {}
     placeholders = ','.join('?' for _ in hashes)
     locs = {h: set() for h in hashes}
 
+    view = _LedgerView(con, algorithm=algorithm)
+
     snap_rows = con.execute(
-        f'''SELECT h.full_hash, s.device_id, s.media_id
+        f'''SELECT h.full_hash, s.owner_key, f.full_path, f.size, f.mtime
             FROM files f
             JOIN snapshots s ON s.id = f.snapshot_id AND s.is_active = 1
             JOIN file_hashes h
-              ON h.device_id = s.device_id
+              ON h.device_id = s.hash_owner
              AND h.full_path = f.full_path
              AND h.size = f.size
              AND h.mtime = COALESCE(f.mtime, 0)
@@ -1813,34 +2234,49 @@ def _replica_counts_for_hashes(con, hashes, algorithm='sha256'):
         [algorithm, *hashes],
     ).fetchall()
     for r in snap_rows:
-        locs[r['full_hash']].add(('dev', r['device_id'], r['media_id'] or ''))
+        if view.snapshot_row_live(r['owner_key'], r['full_path'], r['size'],
+                                  r['full_hash'], r['mtime']):
+            locs[r['full_hash']].add(('owner', r['owner_key']))
 
+    for (owner_key, _path), ev in view.additions.items():
+        if ev['file_hash'] in locs:
+            locs[ev['file_hash']].add(('owner', owner_key))
+
+    # Folder transfers targeting a registered portable medium are tracked authoritatively
+    # by snapshots + ledger_events above; backup_copies covers ZIP archives and
+    # non-media folder targets so there is one source of truth per medium.
     bak_rows = con.execute(
-        f'''SELECT file_hash, target_name, target_path
+        f'''SELECT file_hash, target_name, target_path, backup_type, target_owner_key,
+                   source_device_id, dest_path, size, backed_up_at
             FROM backup_copies
-            WHERE algorithm = ? AND file_hash IN ({placeholders})''',
+            WHERE algorithm = ? AND file_hash IN ({placeholders})
+              AND NOT (backup_type = 'folder' AND target_media_id != '')''',
         [algorithm, *hashes],
     ).fetchall()
     for r in bak_rows:
+        if not view.backup_row_live(r):
+            continue
         locs[r['file_hash']].add(('backup', r['target_name'], r['target_path']))
 
     return {h: len(v) for h, v in locs.items()}
 
 
 def query_hash_replicas(file_hash, algorithm='sha256'):
-    """Return every known copy of ``file_hash`` across active snapshots & backups."""
+    """Return every known live copy of ``file_hash`` across snapshots, ledger, and backups."""
     init_db()
     sync_all_auxiliary_sources()
     con = _connect()
     try:
-        snap_copies = [dict(r) for r in con.execute(
-            '''SELECT s.device_id, s.device_name, s.media_id, s.media_name,
-                      s.filename AS snapshot, s.os_name,
+        view = _LedgerView(con, algorithm=algorithm)
+
+        raw_snap_copies = [dict(r) for r in con.execute(
+            '''SELECT s.owner_key, s.device_id, s.device_name, s.media_id, s.media_name,
+                      s.filename AS snapshot, s.os_name, s.scan_finish,
                       f.full_path, f.dir_path, f.name, f.size, f.mtime, f.cloud_state
                FROM files f
                JOIN snapshots s ON s.id = f.snapshot_id AND s.is_active = 1
                JOIN file_hashes h
-                 ON h.device_id = s.device_id
+                 ON h.device_id = s.hash_owner
                 AND h.full_path = f.full_path
                 AND h.size = f.size
                 AND h.mtime = COALESCE(f.mtime, 0)
@@ -1849,23 +2285,70 @@ def query_hash_replicas(file_hash, algorithm='sha256'):
                ORDER BY s.device_name, f.full_path''',
             (algorithm, file_hash),
         ).fetchall()]
-        backup_copies = [dict(r) for r in con.execute(
-            '''SELECT run_id, backup_name, target_name, target_path, backup_type,
-                      src_path, dest_path, size, backed_up_at
+
+        snap_copies = []
+        seen_owner_paths = set()
+        for c in raw_snap_copies:
+            owner_key = c['owner_key']
+            if not view.snapshot_row_live(owner_key, c['full_path'], c['size'],
+                                          file_hash, c['mtime']):
+                continue
+            snap_copies.append(c)
+            seen_owner_paths.add((owner_key, c['full_path']))
+
+        # Ledger additions made on top of the owner's still-active snapshot
+        # (or on a medium that has not been scanned yet).
+        ledger_copies = []
+        for (owner_key, path), ev in view.additions.items():
+            if ev['file_hash'] != file_hash:
+                continue
+            if (owner_key, path) in seen_owner_paths:
+                continue
+            ledger_copies.append({
+                'owner_key': owner_key,
+                'owner_type': ev['owner_type'],
+                'owner_id': ev['owner_id'],
+                'owner_name': ev['owner_name'],
+                'media_id': ev['owner_id'] if ev['owner_type'] == 'media' else '',
+                'media_name': ev['owner_name'] if ev['owner_type'] == 'media' else '',
+                'device_id': ev['owner_id'] if ev['owner_type'] == 'device' else '',
+                'device_name': ev['owner_name'] if ev['owner_type'] == 'device' else '',
+                'full_path': path,
+                'size': ev['size'],
+                'mtime': ev['mtime'],
+                'timestamp': ev['timestamp'],
+                'run_id': ev['run_id'],
+            })
+            seen_owner_paths.add((owner_key, path))
+
+        # Only include non-media folder backups and ZIP archives in backup_copies;
+        # registered portable media folder copies are tracked via snapshots + ledger_events.
+        raw_backup_copies = con.execute(
+            '''SELECT run_id, backup_name, target_name, target_media_id, target_owner_key,
+                      target_path, backup_type, source_device_id, src_path, dest_path,
+                      dest_rel_path, size, file_hash, backed_up_at
                FROM backup_copies
                WHERE algorithm = ? AND file_hash = ?
+                 AND NOT (backup_type = 'folder' AND target_media_id != '')
                ORDER BY backed_up_at DESC''',
             (algorithm, file_hash),
-        ).fetchall()]
-        distinct_locations = (
-            {('dev', c['device_id'], c['media_id'] or '') for c in snap_copies}
-            | {('backup', b['target_name'], b['target_path']) for b in backup_copies}
-        )
+        ).fetchall()
+        backup_copies = [dict(r) for r in raw_backup_copies if view.backup_row_live(r)]
+
+        distinct_locations = set()
+        for c in snap_copies:
+            distinct_locations.add(('owner', c['owner_key']))
+        for lc in ledger_copies:
+            distinct_locations.add(('owner', lc['owner_key']))
+        for b in backup_copies:
+            distinct_locations.add(('backup', b['target_name'], b['target_path']))
+
         return {
             'hash': file_hash,
             'algorithm': algorithm,
             'location_count': len(distinct_locations),
             'snapshot_copies': snap_copies,
+            'ledger_copies': ledger_copies,
             'backup_copies': backup_copies,
         }
     finally:
@@ -1886,11 +2369,11 @@ def query_duplicates_indexed(scope='all', snapshot_filename=None, min_size=1,
             rows = con.execute(
                 '''SELECT h.full_hash AS file_hash, MAX(f.size) AS size,
                           COUNT(*) AS copy_count,
-                          COUNT(DISTINCT s.device_id || '|' || s.media_id) AS location_count
+                          COUNT(DISTINCT s.owner_key) AS location_count
                    FROM files f
                    JOIN snapshots s ON s.id = f.snapshot_id
                    JOIN file_hashes h
-                     ON h.device_id = s.device_id
+                     ON h.device_id = s.hash_owner
                     AND h.full_path = f.full_path
                     AND h.size = f.size
                     AND h.mtime = COALESCE(f.mtime, 0)
@@ -1906,11 +2389,11 @@ def query_duplicates_indexed(scope='all', snapshot_filename=None, min_size=1,
             rows = con.execute(
                 '''SELECT h.full_hash AS file_hash, MAX(f.size) AS size,
                           COUNT(*) AS copy_count,
-                          COUNT(DISTINCT s.device_id || '|' || s.media_id) AS location_count
+                          COUNT(DISTINCT s.owner_key) AS location_count
                    FROM files f
                    JOIN snapshots s ON s.id = f.snapshot_id AND s.is_active = 1
                    JOIN file_hashes h
-                     ON h.device_id = s.device_id
+                     ON h.device_id = s.hash_owner
                     AND h.full_path = f.full_path
                     AND h.size = f.size
                     AND h.mtime = COALESCE(f.mtime, 0)
@@ -1933,12 +2416,12 @@ def query_duplicates_indexed(scope='all', snapshot_filename=None, min_size=1,
 
             if scope == 'snapshot' and snapshot_filename:
                 copies = [dict(c) for c in con.execute(
-                    '''SELECT s.device_id, s.device_name, s.media_name, s.filename AS snapshot,
-                              f.full_path, f.name, f.size, f.mtime, f.cloud_state
+                    '''SELECT s.owner_key, s.device_id, s.device_name, s.media_id, s.media_name,
+                              s.filename AS snapshot, f.full_path, f.name, f.size, f.mtime, f.cloud_state
                        FROM files f
                        JOIN snapshots s ON s.id = f.snapshot_id
                        JOIN file_hashes h
-                         ON h.device_id = s.device_id
+                         ON h.device_id = s.hash_owner
                         AND h.full_path = f.full_path
                         AND h.size = f.size
                         AND h.mtime = COALESCE(f.mtime, 0)
@@ -1949,12 +2432,12 @@ def query_duplicates_indexed(scope='all', snapshot_filename=None, min_size=1,
                 ).fetchall()]
             else:
                 copies = [dict(c) for c in con.execute(
-                    '''SELECT s.device_id, s.device_name, s.media_name, s.filename AS snapshot,
-                              f.full_path, f.name, f.size, f.mtime, f.cloud_state
+                    '''SELECT s.owner_key, s.device_id, s.device_name, s.media_id, s.media_name,
+                              s.filename AS snapshot, f.full_path, f.name, f.size, f.mtime, f.cloud_state
                        FROM files f
                        JOIN snapshots s ON s.id = f.snapshot_id AND s.is_active = 1
                        JOIN file_hashes h
-                         ON h.device_id = s.device_id
+                         ON h.device_id = s.hash_owner
                         AND h.full_path = f.full_path
                         AND h.size = f.size
                         AND h.mtime = COALESCE(f.mtime, 0)
@@ -2003,21 +2486,26 @@ def analyze_retirement(snapshot_filename, filter_in=None, filter_out=None,
 
     filter_in = filter_in or []
     filter_out = filter_out or []
-    exclude_set = set(exclude_device_ids or [])
-    exclude_set.add(meta['device_id'])
+    source_owner_key = meta.get('owner_key') or owner_key_for_snapshot(
+        meta['device_id'], meta.get('media_id', ''),
+    )
+    source_hash_owner = snapshot_hash_owner(meta)
+    exclude_owners = set(exclude_device_ids or [])
+    exclude_owners.add(source_owner_key)
     rules_by_group = get_rules_by_group(meta['device_id']) if (filter_in or filter_out) else {}
 
     con = _connect()
     try:
-        # Build set of hashes safely present on other active devices/media or backups.
+        view = _LedgerView(con, algorithm=algorithm)
         other_locations = {}
 
         snap_rows = con.execute(
-            '''SELECT h.full_hash, s.device_id, s.device_name, s.media_id, s.media_name, f.full_path
+            '''SELECT h.full_hash, s.owner_key, f.size, f.mtime,
+                      s.device_id, s.device_name, s.media_id, s.media_name, f.full_path
                FROM files f
                JOIN snapshots s ON s.id = f.snapshot_id AND s.is_active = 1
                JOIN file_hashes h
-                 ON h.device_id = s.device_id
+                 ON h.device_id = s.hash_owner
                 AND h.full_path = f.full_path
                 AND h.size = f.size
                 AND h.mtime = COALESCE(f.mtime, 0)
@@ -2026,28 +2514,52 @@ def analyze_retirement(snapshot_filename, filter_in=None, filter_out=None,
             (algorithm, meta['id']),
         ).fetchall()
         for r in snap_rows:
-            if r['device_id'] in exclude_set and (r['media_id'] or '') == (meta['media_id'] or ''):
+            if r['owner_key'] in exclude_owners:
+                continue
+            if not view.snapshot_row_live(r['owner_key'], r['full_path'], r['size'],
+                                          r['full_hash'], r['mtime']):
                 continue
             other_locations.setdefault(r['full_hash'], []).append({
-                'kind': 'device',
+                'kind': 'media' if r['media_id'] else 'device',
+                'owner_key': r['owner_key'],
                 'device_id': r['device_id'],
                 'device_name': r['device_name'],
+                'media_id': r['media_id'],
                 'media_name': r['media_name'],
                 'path': r['full_path'],
             })
 
+        # Ledger additions on other owners made on top of their active snapshot
+        for (owner_key, path), ev in view.additions.items():
+            if owner_key in exclude_owners:
+                continue
+            other_locations.setdefault(ev['file_hash'], []).append({
+                'kind': ev['owner_type'],
+                'owner_key': owner_key,
+                'media_id': ev['owner_id'] if ev['owner_type'] == 'media' else '',
+                'media_name': ev['owner_name'] if ev['owner_type'] == 'media' else '',
+                'device_name': ev['owner_name'] if ev['owner_type'] == 'device' else '',
+                'path': path,
+            })
+
         bak_rows = con.execute(
-            '''SELECT file_hash, backup_name, target_name, target_path, dest_path
+            '''SELECT file_hash, backup_name, target_name, target_media_id, target_owner_key,
+                      target_path, backup_type, source_device_id, dest_path,
+                      dest_rel_path, size, backed_up_at
                FROM backup_copies
-               WHERE algorithm = ? AND file_hash IS NOT NULL''',
+               WHERE algorithm = ? AND file_hash IS NOT NULL
+                 AND NOT (backup_type = 'folder' AND target_media_id != '')''',
             (algorithm,),
         ).fetchall()
         for r in bak_rows:
+            if not view.backup_row_live(r):
+                continue
             other_locations.setdefault(r['file_hash'], []).append({
                 'kind': 'backup',
                 'target_name': r['target_name'],
+                'target_media_id': r['target_media_id'],
                 'backup_name': r['backup_name'],
-                'path': r['dest_path'],
+                'path': r['dest_rel_path'] or r['dest_path'],
             })
 
         where = ['f.snapshot_id = ?']
@@ -2067,7 +2579,7 @@ def analyze_retirement(snapshot_filename, filter_in=None, filter_out=None,
                  AND h.algorithm = ?
                 WHERE {' AND '.join(where)}
                 ORDER BY f.size DESC, f.id ASC''',
-            [meta['device_id'], algorithm, *params],
+            [source_hash_owner, algorithm, *params],
         ).fetchall()
 
         unhashed = []
@@ -2082,6 +2594,11 @@ def analyze_retirement(snapshot_filename, filter_in=None, filter_out=None,
 
         for r in rows:
             fp = r['full_path']
+            # Removals only lower *replica counts* elsewhere. They never drop rows
+            # from this list: a file restored to its old path with identical content
+            # would otherwise be omitted here and from skip_existing_replicas backups.
+            # A file that really was moved away is listed as redundant (its content
+            # now lives at the destination), which is harmless.
             if filter_out and item_matches_groups(fp, 'f', rules_by_group, filter_out):
                 continue
             if filter_in and not item_matches_groups(fp, 'f', rules_by_group, filter_in):
@@ -2209,7 +2726,7 @@ def get_hash_coverage_stats(algorithm='sha256'):
                  ON f.snapshot_id = s.id
                 AND (f.cloud_state IS NULL OR f.cloud_state != 'not_fully_local')
                LEFT JOIN file_hashes h
-                 ON h.device_id = s.device_id
+                 ON h.device_id = s.hash_owner
                 AND h.full_path = f.full_path
                 AND h.size = f.size
                 AND h.mtime = COALESCE(f.mtime, 0)
