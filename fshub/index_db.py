@@ -26,6 +26,7 @@ from .utils import (
     UnsafePathError,
     encode_name_component,
     format_bytes,
+    fsync_dir,
     get_machine_id,
     join_snapshot_path,
     safe_join,
@@ -1466,10 +1467,13 @@ def sync_backups_from_disk():
                             dest = r.get('dest_path', '')
                             dest_rel = r.get('dest_rel_path', '')
                             if target_media_id and dest_rel:
+                                # Also invalidate records written to the same absolute
+                                # path before the disk was registered as a medium.
                                 con.execute(
                                     "DELETE FROM backup_copies WHERE backup_type = 'folder' "
-                                    "AND target_media_id = ? AND dest_rel_path = ?",
-                                    (target_media_id, dest_rel),
+                                    "AND ((target_media_id = ? AND dest_rel_path = ?) "
+                                    "OR (? != '' AND dest_path = ?))",
+                                    (target_media_id, dest_rel, dest, dest),
                                 )
                             elif dest:
                                 con.execute(
@@ -1537,11 +1541,13 @@ def _next_ledger_seq():
         return _last_ledger_seq
 
 
-def append_ledger_events(owner_key, events):
+def append_ledger_events(owner_key, events, durable=False):
     """Append replica lifecycle events (``add`` / ``remove``) to synced JSONL & SQLite.
 
     Events keep global replica accounting accurate immediately after a copy or
     move without requiring a full rescan of either the host or removable disk.
+    With ``durable`` the JSONL log (the source of truth; SQLite is a rebuildable
+    cache) is fsynced before returning, and failures propagate to the caller.
     """
     if not events:
         return
@@ -1581,10 +1587,15 @@ def append_ledger_events(owner_key, events):
         # Import any remote/synced ledger events already on disk before appending
         # and advancing the file watermark so remote events are never skipped.
         sync_ledger_from_disk()
+        is_new_file = not os.path.exists(log_path)
         with open(log_path, 'a', encoding='utf-8') as f:
             for item in normalized:
                 f.write(json.dumps(item, ensure_ascii=False) + '\n')
             f.flush()
+            if durable:
+                os.fsync(f.fileno())
+        if durable and is_new_file:
+            fsync_dir(os.path.dirname(log_path))
 
         con = _connect()
         try:

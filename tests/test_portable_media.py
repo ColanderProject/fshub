@@ -666,9 +666,9 @@ def test_batched_move_persists_metadata_per_batch_and_removes_all_sources(
     ledger_calls = []
     real_append = index_db.append_ledger_events
 
-    def spy_append(owner_key, events):
+    def spy_append(owner_key, events, durable=False):
         ledger_calls.append([e['action'] for e in events])
-        return real_append(owner_key, events)
+        return real_append(owner_key, events, durable=durable)
 
     monkeypatch.setattr(index_db, 'append_ledger_events', spy_append)
 
@@ -699,7 +699,7 @@ def test_batched_move_keeps_whole_batch_when_metadata_fails(client, tmp_path, mo
         (src_dir / f'k{i}.bin').write_bytes(b'keep' * (i + 1))
     _usb, media_id = _register_usb(client, tmp_path, 'MetaFailUSB')
 
-    def failing_append(_owner_key, _events):
+    def failing_append(_owner_key, _events, durable=False):
         raise OSError('simulated ledger write failure')
 
     monkeypatch.setattr(index_db, 'append_ledger_events', failing_append)
@@ -731,8 +731,8 @@ def test_batched_move_keeps_source_when_destination_replaced_before_unlink(
     real_append = index_db.append_ledger_events
     replaced = []
 
-    def append_then_clobber(owner_key, events):
-        result = real_append(owner_key, events)
+    def append_then_clobber(owner_key, events, durable=False):
+        result = real_append(owner_key, events, durable=durable)
         if not replaced:
             victim = next(e for e in events if e['action'] == 'add' and e['path'].endswith('/a.bin'))
             dest = os.path.join(str(usb), *victim['path'].strip('/').split('/'))
@@ -821,7 +821,7 @@ def test_copy_mode_reports_metadata_failures(client, tmp_path, monkeypatch):
     (src_dir / 'y.bin').write_bytes(b'y' * 10)
     usb, media_id = _register_usb(client, tmp_path, 'CopyMetaUSB')
 
-    def failing_append(_owner_key, _events):
+    def failing_append(_owner_key, _events, durable=False):
         raise OSError('simulated ledger write failure')
 
     monkeypatch.setattr(index_db, 'append_ledger_events', failing_append)
@@ -1199,3 +1199,104 @@ def test_move_records_removal_before_unlink(client, tmp_path, monkeypatch):
     rep = index_db.query_hash_replicas(file_hash)
     assert rep['snapshot_copies'] == []      # recorded as removed: under-count
     assert rep['location_count'] == 1        # only the destination copy
+
+
+def test_move_makes_ledger_and_log_durable_before_unlinking(client, tmp_path, monkeypatch):
+    """Records of where moved content now lives are fsynced before any source is deleted."""
+    import fshub.api.backup as backup_module
+
+    src_dir = tmp_path / 'durable_meta_src'
+    src_dir.mkdir()
+    (src_dir / 'd1.bin').write_bytes(b'one')
+    (src_dir / 'd2.bin').write_bytes(b'two')
+    _usb, media_id = _register_usb(client, tmp_path, 'DurableMetaUSB')
+
+    trace = []
+    real_append = index_db.append_ledger_events
+    real_sync = backup_module.BackupLog.sync
+    real_unlink = os.unlink
+    sources = {os.path.normcase(str(src_dir / n)) for n in ('d1.bin', 'd2.bin')}
+
+    def spy_append(owner_key, events, durable=False):
+        trace.append(('ledger', events[0]['action'], durable))
+        return real_append(owner_key, events, durable=durable)
+
+    def spy_sync(self):
+        trace.append(('log-sync',))
+        return real_sync(self)
+
+    def spy_unlink(path, *args, **kwargs):
+        if os.path.normcase(str(path)) in sources:
+            trace.append(('unlink',))
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(index_db, 'append_ledger_events', spy_append)
+    monkeypatch.setattr(backup_module.BackupLog, 'sync', spy_sync)
+    monkeypatch.setattr(backup_module.os, 'unlink', spy_unlink)
+
+    resp = client.post('/api/v1/transfer', json={
+        'paths': [str(src_dir)], 'target_media_id': media_id, 'mode': 'move',
+    })
+    assert resp.status_code == 200
+    st = _wait_for_backup(client, resp.get_json()['task_id'])
+    assert st['status'] == 'completed'
+    assert st['removed_source_files'] == 2
+
+    first_unlink = trace.index(('unlink',))
+    before = trace[:first_unlink]
+    assert ('ledger', 'add', True) in before
+    assert ('log-sync',) in before
+    assert ('ledger', 'remove', True) in before
+
+
+def test_media_write_invalidates_unbound_backup_record_at_same_path(client, tmp_path):
+    """A disk first used as a plain target path, then registered, must not keep stale records."""
+    src = tmp_path / 'reg_later_src'
+    src.mkdir()
+    f = src / 'doc.bin'
+    v1, v2 = b'first version', b'second, different version'
+    h1, h2 = hashlib.sha256(v1).hexdigest(), hashlib.sha256(v2).hexdigest()
+    disk = tmp_path / 'reg_later_disk'
+    disk.mkdir()
+
+    f.write_bytes(v1)
+    r1 = client.post('/api/v1/transfer', json={
+        'paths': [str(f)], 'target_path': str(disk / 'sub'), 'mode': 'copy',
+    })
+    assert _wait_for_backup(client, r1.get_json()['task_id'])['status'] == 'completed'
+    assert index_db.query_hash_replicas(h1)['location_count'] == 1
+
+    media_id = client.post('/api/v1/media/register', json={
+        'name': 'RegLater', 'mount_path': str(disk), 'write_marker': True,
+    }).get_json()['media']['media_id']
+    f.write_bytes(v2)
+    r2 = client.post('/api/v1/transfer', json={
+        'paths': [str(f)], 'target_media_id': media_id, 'target_subpath': 'sub', 'mode': 'copy',
+    })
+    assert _wait_for_backup(client, r2.get_json()['task_id'])['status'] == 'completed'
+
+    assert index_db.query_hash_replicas(h1)['location_count'] == 0
+    assert index_db.query_hash_replicas(h2)['location_count'] == 1
+
+
+def test_host_scans_only_skip_registered_portable_media(client, tmp_path, monkeypatch):
+    """Unregistered 'removable' volumes are ordinary host storage, and with no bound media
+    registered the (slow) volume detection is not run at all."""
+    calls = []
+    fake_volume = {
+        'mount_path': str(tmp_path / 'unregistered_usb'), 'is_removable': True,
+        'is_system_root': False, 'marker': None, 'volume_fingerprint': '',
+    }
+
+    def fake_detect():
+        calls.append(1)
+        return [dict(fake_volume)]
+
+    monkeypatch.setattr(media_mod, 'detect_mounted_volumes', fake_detect)
+    assert media_mod.get_portable_mount_paths() == []
+    assert calls == []
+
+    usb, _media_id = _register_usb(client, tmp_path, 'SkipMeUSB')
+    calls.clear()
+    assert media_mod.get_portable_mount_paths() == [os.path.realpath(str(usb))]
+    assert calls  # detection runs once bound media exist

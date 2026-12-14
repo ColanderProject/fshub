@@ -19,6 +19,7 @@ from ..utils import (
     UnsafePathError,
     encode_name_component,
     ensure_within,
+    fsync_dir as _fsync_dir,
     get_machine_id,
     snapshot_relative_path,
 )
@@ -44,11 +45,20 @@ class BackupLog:
     def __init__(self, path, meta):
         self.path = path
         self._file = open(path, 'x', encoding='utf-8')
+        self._dir_synced = False
         self.write(meta)
 
     def write(self, entry):
         self._file.write(json.dumps(entry) + '\n')
         self._file.flush()
+
+    def sync(self):
+        """Make everything written so far durable (move mode, before deleting sources)."""
+        self._file.flush()
+        os.fsync(self._file.fileno())
+        if not self._dir_synced:
+            _fsync_dir(os.path.dirname(self.path))
+            self._dir_synced = True
 
     def record(self, src, dest, size, action, result, file_hash=None,
                algorithm='sha256', dest_rel_path=None):
@@ -292,17 +302,6 @@ def _makedirs(path, durable=False):
     if durable:
         for new_dir in reversed(created):
             _fsync_dir(os.path.dirname(new_dir))
-
-
-def _fsync_dir(dir_path):
-    """Best-effort directory fsync on POSIX so rename/mkdir entries survive sudden power loss."""
-    if os.name != 'posix' or not hasattr(os, 'O_DIRECTORY'):
-        return
-    fd = os.open(dir_path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def _is_media_anchor_path(path, snapshot_os):
@@ -1092,8 +1091,12 @@ class _TransferBatch:
 
         for owner_key, entries in hashes_by_owner.items():
             index_db.append_hash_records(owner_key, entries)
+        # Move mode deletes the sources next, so the records of where their
+        # content now lives must be durable first (one fsync per batch). Hash
+        # records are a recomputable cache and stay best-effort.
+        durable = self.mode == 'move'
         if add_events:
-            index_db.append_ledger_events(target_owner_key, add_events)
+            index_db.append_ledger_events(target_owner_key, add_events, durable=durable)
 
         if self.mode == 'move':
             # Persist destination backup log entries before deleting sources
@@ -1104,6 +1107,7 @@ class _TransferBatch:
                     'backup', 'success', file_hash=it['file_hash'],
                     dest_rel_path=it['dest_rel_path'],
                 )
+            self.log.sync()
 
     @staticmethod
     def _removal_blocker(it):
@@ -1206,7 +1210,9 @@ class _TransferBatch:
                 recorded.append(it)
         for owner_key, group in by_owner.items():
             try:
-                index_db.append_ledger_events(owner_key, [self._removal_event(it) for it in group])
+                index_db.append_ledger_events(
+                    owner_key, [self._removal_event(it) for it in group], durable=True,
+                )
             except Exception as ledger_err:  # noqa: BLE001
                 for it in group:
                     _record(self.task_id, self.log, it['source_logical_path'],

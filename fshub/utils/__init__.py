@@ -87,6 +87,20 @@ def ensure_within(base_dir, target_path, what='path'):
     return candidate
 
 
+def fsync_dir(dir_path):
+    """Fsync a directory on POSIX so new/renamed entries survive sudden power loss.
+
+    A no-op on Windows, where directory handles cannot be fsynced this way.
+    """
+    if os.name != 'posix' or not hasattr(os, 'O_DIRECTORY'):
+        return
+    fd = os.open(dir_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _get_linux_os_release():
     """Return freedesktop os-release data across Python versions."""
     if platform.system() != 'Linux':

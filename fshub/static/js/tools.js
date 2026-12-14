@@ -8,6 +8,7 @@ const DevicesState = {
 
 const BackupState = {
     previewData: null,
+    previewRequest: null, // JSON of the exact request the visible preview describes
     previewPage: 1,
     previewPerPage: 50,
     taskId: null,
@@ -909,6 +910,7 @@ async function performBackupDryRun(backupTypeParam) {
         return;
     }
     BackupState.previewData = data.files_to_backup || [];
+    BackupState.previewRequest = JSON.stringify({ ...payload, dry_run: false });
     BackupState.previewPage = 1;
     const modeLabel = payload.mode === 'move' ? 'MOVED (source deleted after verified write)' : 'copied';
     document.getElementById('backup-preview-summary').textContent =
@@ -954,6 +956,16 @@ function renderBackupPreviewTable() {
 
 async function confirmAndStartBackup() {
     const payload = _backupPayload(BackupState.type, false);
+    // Only run what was previewed: e.g. previewing Copy and then switching the
+    // mode to Move must not delete sources under a preview that said "copied".
+    if (JSON.stringify(payload) !== BackupState.previewRequest) {
+        alert('Backup settings changed after the preview. Please preview again before starting.');
+        document.getElementById('backup-preview').style.display = 'none';
+        BackupState.previewData = null;
+        BackupState.previewRequest = null;
+        return;
+    }
+    BackupState.previewRequest = null;
     document.getElementById('backup-preview').style.display = 'none';
     document.getElementById('backup-progress').style.display = 'block';
     document.getElementById('backup-progress-bar').style.width = '0%';
@@ -1116,6 +1128,7 @@ function initOtherTabs() {
     document.getElementById('cancel-preview').addEventListener('click', () => {
         document.getElementById('backup-preview').style.display = 'none';
         BackupState.previewData = null;
+        BackupState.previewRequest = null;
     });
     document.getElementById('stop-backup').addEventListener('click', stopBackup);
     document.getElementById('backup-tab').addEventListener('shown.bs.tab', () => {

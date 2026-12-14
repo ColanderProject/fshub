@@ -942,8 +942,16 @@ def delete_registered_media(media_id):
 
 
 def get_portable_mount_paths(exclude_mount=None):
-    """Return mount paths of online portable media (for auto-skipping on host scans)."""
-    registered, detected = get_online_media_status()
+    """Return mount paths of online registered portable media (auto-skipped on host scans).
+
+    Only media the user registered (with a portable binding) are skipped: an
+    unregistered volume is ordinary host storage, and lsblk's removable/hotplug
+    flags also mark many internal disks. Without such media there is nothing to
+    skip, so the (slow) volume detection is not run at all.
+    """
+    if not any(has_portable_binding(m) for m in load_registered_media()):
+        return []
+    registered, _detected = get_online_media_status()
     exclude_norm = (
         os.path.normcase(os.path.realpath(exclude_mount)).rstrip(os.sep) or os.sep
         if exclude_mount else None
@@ -952,12 +960,6 @@ def get_portable_mount_paths(exclude_mount=None):
     for item in registered:
         if item.get('portable', True) and item.get('online') and item.get('mount_path'):
             mp = os.path.realpath(item['mount_path'])
-            if exclude_norm and (os.path.normcase(mp).rstrip(os.sep) or os.sep) == exclude_norm:
-                continue
-            mounts.add(mp)
-    for vol in detected:
-        if vol.get('is_removable') and not vol.get('is_system_root') and vol.get('mount_path'):
-            mp = os.path.realpath(vol['mount_path'])
             if exclude_norm and (os.path.normcase(mp).rstrip(os.sep) or os.sep) == exclude_norm:
                 continue
             mounts.add(mp)
