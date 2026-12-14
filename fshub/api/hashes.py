@@ -315,6 +315,7 @@ def _execute_persistent_hash(task_id, stop_event, data, only_size_collisions=Fal
 
     reused_results = []
     to_hash = []
+    path_errors = []
     for f in files:
         fp = f['full_path']
         sz = f['size']
@@ -331,7 +332,11 @@ def _execute_persistent_hash(task_id, stop_event, data, only_size_collisions=Fal
             })
         else:
             f = dict(f)
-            f['_disk_path'] = _disk_path(fp)
+            try:
+                f['_disk_path'] = _disk_path(fp)
+            except ValueError as e:
+                path_errors.append({'file_path': fp, 'error': str(e)})
+                continue
             to_hash.append(f)
 
     # Optional quick-hash pre-filter for duplicate mode on large files
@@ -446,6 +451,7 @@ def _execute_persistent_hash(task_id, stop_event, data, only_size_collisions=Fal
         stop_event=stop_event,
         on_done=on_done,
     )
+    errors = path_errors + errors
     flush_batch(force=True)
 
     all_results = reused_results + new_results

@@ -1529,16 +1529,23 @@ def _ledger_file(owner_key):
     )
 
 
-_ledger_seq_lock = threading.Lock()
-_last_ledger_seq = 0
+_ledger_seq_last = {}  # (index db path, writer) -> last allocated sequence
 
 
-def _next_ledger_seq():
-    """Strictly increasing per-process sequence (ns resolution) for this writer."""
-    global _last_ledger_seq
-    with _ledger_seq_lock:
-        _last_ledger_seq = max(time.time_ns(), _last_ledger_seq + 1)
-        return _last_ledger_seq
+def _next_ledger_seq(con, writer):
+    """Strictly increasing sequence for ``writer``; call with ``_write_lock`` held.
+
+    Continues from the writer's highest recorded sequence, so it keeps increasing
+    across restarts even if the wall clock was corrected backwards meanwhile.
+    """
+    key = (get_config().index_db_path, writer)
+    last = _ledger_seq_last.get(key)
+    if last is None:
+        row = con.execute('SELECT MAX(seq) FROM ledger_events WHERE writer = ?', (writer,)).fetchone()
+        last = int(row[0] or 0)
+    seq = max(time.time_ns(), last + 1)
+    _ledger_seq_last[key] = seq
+    return seq
 
 
 def append_ledger_events(owner_key, events, durable=False):
@@ -1580,25 +1587,29 @@ def append_ledger_events(owner_key, events, durable=False):
             # Orders events of one writer reliably; events of different writers
             # are never ordered against each other (see _LedgerView).
             'writer': ev.get('writer') or writer,
-            'seq': int(ev.get('seq') or _next_ledger_seq()),
+            'seq': int(ev.get('seq') or 0),  # allocated below, under the lock
         })
 
     with _write_lock:
         # Import any remote/synced ledger events already on disk before appending
         # and advancing the file watermark so remote events are never skipped.
         sync_ledger_from_disk()
-        is_new_file = not os.path.exists(log_path)
-        with open(log_path, 'a', encoding='utf-8') as f:
-            for item in normalized:
-                f.write(json.dumps(item, ensure_ascii=False) + '\n')
-            f.flush()
-            if durable:
-                os.fsync(f.fileno())
-        if durable and is_new_file:
-            fsync_dir(os.path.dirname(log_path))
-
         con = _connect()
         try:
+            for item in normalized:
+                if not item['seq']:
+                    item['seq'] = _next_ledger_seq(con, item['writer'])
+
+            is_new_file = not os.path.exists(log_path)
+            with open(log_path, 'a', encoding='utf-8') as f:
+                for item in normalized:
+                    f.write(json.dumps(item, ensure_ascii=False) + '\n')
+                f.flush()
+                if durable:
+                    os.fsync(f.fileno())
+            if durable and is_new_file:
+                fsync_dir(os.path.dirname(log_path))
+
             con.executemany('''
                 INSERT OR IGNORE INTO ledger_events (
                     event_id, timestamp, action, owner_key, owner_type, owner_id,

@@ -1452,3 +1452,107 @@ def test_media_claimed_by_two_mounted_volumes_is_not_resolved(client, tmp_path, 
     assert item['online'] is False
     assert 'Several mounted volumes' in item['warning']
     assert all('Several mounted volumes' in v['warning'] for v in detected)
+
+
+def test_explicit_paths_reject_snapshot_only_options(client, tmp_path):
+    """Filters / skip_existing_replicas cannot apply to explicit paths: fail instead of ignoring them."""
+    src = tmp_path / 'explicit_filter_src'
+    src.mkdir()
+    (src / 'x.bin').write_bytes(b'x')
+    for extra in ({'filter_out': ['Media']}, {'skip_existing_replicas': True}):
+        resp = client.post('/api/v1/transfer', json={
+            'paths': [str(src)], 'target_path': str(tmp_path / 'explicit_filter_target'),
+            'mode': 'move', **extra,
+        })
+        assert resp.status_code == 400
+        assert 'snapshot sources only' in resp.get_json()['error']
+    assert (src / 'x.bin').exists()
+
+
+def test_transfer_stops_when_target_medium_is_unmounted(client, tmp_path, monkeypatch):
+    """Once the medium's device changes, nothing more is written and no source is deleted."""
+    import fshub.api.backup as backup_module
+
+    src = tmp_path / 'unmount_src'
+    src.mkdir()
+    (src / 'u.bin').write_bytes(b'unmounted')
+    usb, media_id = _register_usb(client, tmp_path, 'UnmountUSB')
+
+    real_device_of = backup_module._device_of
+    calls = []
+
+    def device_changes_after_prepare(path):
+        calls.append(path)
+        dev = real_device_of(path)
+        return dev if len(calls) == 1 else dev + 1  # "another filesystem" from now on
+
+    monkeypatch.setattr(backup_module, '_device_of', device_changes_after_prepare)
+    resp = client.post('/api/v1/transfer', json={
+        'paths': [str(src)], 'target_media_id': media_id, 'mode': 'move',
+    })
+    assert resp.status_code == 200
+    st = _wait_for_backup(client, resp.get_json()['task_id'])
+    assert st['status'] == 'error'
+    assert 'no longer mounted' in st['error']
+    assert (src / 'u.bin').exists()
+    assert not list(usb.rglob('u.bin'))
+
+
+def test_files_written_off_the_medium_are_not_published_or_moved(client, tmp_path, monkeypatch):
+    """A destination that is not on the medium's device keeps its source and gets no metadata."""
+    import fshub.api.backup as backup_module
+
+    src = tmp_path / 'offdev_src'
+    src.mkdir()
+    payload = b'landed on the wrong device'
+    (src / 'o.bin').write_bytes(payload)
+    _usb, media_id = _register_usb(client, tmp_path, 'OffDeviceUSB')
+    # The mount always reports a device the written files are not on.
+    monkeypatch.setattr(backup_module, '_device_of', lambda path: -12345)
+
+    resp = client.post('/api/v1/transfer', json={
+        'paths': [str(src)], 'target_media_id': media_id, 'mode': 'move',
+    })
+    st = _wait_for_backup(client, resp.get_json()['task_id'])
+    assert st['failed_files'] == 1
+    assert st['removed_source_files'] == 0
+    assert (src / 'o.bin').exists()
+    assert index_db.query_hash_replicas(hashlib.sha256(payload).hexdigest())['location_count'] == 0
+
+
+def test_writer_sequence_survives_restart_and_backward_clock(config, monkeypatch):
+    """A later overwrite by the same writer wins even if the clock went back across a restart."""
+    owner = 'media:seq_restart'
+    old_hash, new_hash = '5' * 64, '6' * 64
+    # Recorded by a (fast-clock) earlier run: above today's time_ns, within SQLite's int64.
+    index_db.append_ledger_events(owner, [_ledger_add(owner, '/f.bin', old_hash, seq=4 * 10 ** 18)])
+
+    monkeypatch.setattr(index_db, '_ledger_seq_last', {})  # process restart
+    monkeypatch.setattr(index_db.time, 'time_ns', lambda: 1)  # clock corrected backwards
+    index_db.append_ledger_events(owner, [_ledger_add(owner, '/f.bin', new_hash)])
+
+    assert index_db.query_hash_replicas(new_hash)['location_count'] == 1
+    assert index_db.query_hash_replicas(old_hash)['location_count'] == 0
+
+
+def test_host_scans_skip_both_mounts_of_an_ambiguous_medium(client, tmp_path, monkeypatch):
+    """Original + clone both stay out of host scans although the medium is unresolved."""
+    usb, _media_id = _register_usb(client, tmp_path, 'AmbiguousSkipUSB')
+    clone = tmp_path / 'ambiguous_clone'
+    clone.mkdir()
+    marker = media_mod.read_media_marker(str(usb))
+    monkeypatch.setattr(media_mod, 'detect_mounted_volumes', lambda: [
+        {'mount_path': str(usb), 'marker': marker, 'volume_fingerprint': ''},
+        {'mount_path': str(clone), 'marker': marker, 'volume_fingerprint': ''},
+    ])
+    assert media_mod.get_portable_mount_paths() == sorted(
+        [os.path.realpath(str(usb)), os.path.realpath(str(clone))]
+    )
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='drive-qualified components only switch drives on Windows')
+def test_portable_paths_cannot_switch_drives(tmp_path):
+    with pytest.raises(ValueError):
+        media_mod.from_media_relative_path(str(tmp_path), '/C:/Windows/win.ini')
+    assert media_mod.from_media_relative_path(str(tmp_path), '/a/b.bin') == os.path.join(
+        os.path.realpath(str(tmp_path)), 'a', 'b.bin')

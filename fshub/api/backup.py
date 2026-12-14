@@ -471,13 +471,38 @@ def _resolve_target(data):
     if os.path.exists(target_path) and not os.path.isdir(target_path):
         return None, ({'error': 'target_path must be a directory'}, 400)
 
+    target_media_dev = None
+    if target_media_mount:
+        try:
+            target_media_dev = _device_of(target_media_mount)
+        except OSError as e:
+            return None, ({'error': f'Target media mount is not accessible: {e}'}, 400)
+
     return {
         'target_path': os.path.realpath(target_path),
         'raw_target_path': target_path,
         'target_media_id': target_media_id,
         'target_media_name': (target_media.get('name') if target_media else '') or '',
         'target_media_mount': os.path.realpath(target_media_mount) if target_media_mount else '',
+        'target_media_dev': target_media_dev,
     }, None
+
+
+def _device_of(path):
+    return os.stat(path).st_dev
+
+
+def _check_target_mounted(mount, dev):
+    """Fail closed once the target medium is unmounted or replaced: writing on
+    would land in the bare mountpoint directory on the host disk."""
+    if dev is None:
+        return
+    try:
+        current = _device_of(mount)
+    except OSError:
+        current = None
+    if current != dev:
+        raise OSError(f'Target medium is no longer mounted at {mount}; transfer stopped')
 
 
 def _prepare_backup(data, backup_type):
@@ -525,6 +550,16 @@ def _prepare_backup(data, backup_type):
 
     skipped_files = []
     meta = None
+
+    if explicit_paths is not None and (filter_in or filter_out or skip_existing_replicas):
+        # Fail closed: these options select from a snapshot. Silently ignoring
+        # them would transfer -- and in move mode delete -- excluded files.
+        return None, ({
+            'error': (
+                'filter_in, filter_out and skip_existing_replicas apply to snapshot '
+                'sources only; clear them to transfer explicit paths'
+            ),
+        }, 400)
 
     if explicit_paths is not None:
         # Explicit paths always refer to live local filesystem paths; never let
@@ -597,9 +632,12 @@ def _prepare_backup(data, backup_type):
             for candidate in report['redundant']:
                 disk_candidate = dict(candidate)
                 if source_media_mount:
-                    disk_candidate['full_path'] = media_mod.from_media_relative_path(
-                        source_media_mount, candidate['full_path'],
-                    )
+                    try:
+                        disk_candidate['full_path'] = media_mod.from_media_relative_path(
+                            source_media_mount, candidate['full_path'],
+                        )
+                    except ValueError as e:
+                        return None, ({'error': f'Invalid portable path in snapshot: {e}'}, 400)
                 if _file_still_matches_snapshot(disk_candidate):
                     skipped_files.append(candidate)
                 else:
@@ -616,7 +654,12 @@ def _prepare_backup(data, backup_type):
                     continue
                 item = dict(f)
                 item['_snap_path'] = f['full_path']
-                item['full_path'] = media_mod.from_media_relative_path(source_media_mount, f['full_path'])
+                try:
+                    item['full_path'] = media_mod.from_media_relative_path(
+                        source_media_mount, f['full_path'],
+                    )
+                except ValueError as e:
+                    return None, ({'error': f'Invalid portable path in snapshot: {e}'}, 400)
                 resolved.append(item)
             files_to_backup = resolved
 
@@ -684,6 +727,7 @@ def _prepare_backup(data, backup_type):
         'target_media_id': target_info['target_media_id'],
         'target_media_name': target_info['target_media_name'],
         'target_media_mount': target_info['target_media_mount'],
+        'target_media_dev': target_info['target_media_dev'],
         'files': files_to_backup,
         'dest_keys': dest_keys,
         'skipped_files': skipped_files,
@@ -842,6 +886,7 @@ def create_folder_backup():
                 'media_id': ctx['target_media_id'],
                 'media_name': ctx['target_media_name'],
                 'mount_path': ctx['target_media_mount'],
+                'dev': ctx['target_media_dev'],
             } if ctx['target_media_id'] else None,
             reservation_id,
         ),
@@ -995,12 +1040,13 @@ def _same_file_state(a, b):
 class _TransferBatch:
     """Buffer per-file replica metadata of a folder transfer and persist it in batches."""
 
-    def __init__(self, task_id, log, mode, run_id, target_owner):
+    def __init__(self, task_id, log, mode, run_id, target_owner, target_dev=None):
         self.task_id = task_id
         self.log = log
         self.mode = mode
         self.run_id = run_id
         self.target_owner = target_owner
+        self.target_dev = target_dev  # device of the target medium, if any
         self._pending = []
         self._last_flush = time.monotonic()
 
@@ -1044,6 +1090,9 @@ class _TransferBatch:
             try:
                 ok = _same_file_state(
                     os.stat(it['dest_full_path'], follow_symlinks=False), it['dest_stat'])
+                # Written somewhere other than the medium (it was unmounted mid-copy).
+                if self.target_dev is not None and it['dest_stat'].st_dev != self.target_dev:
+                    ok = False
             except OSError:
                 ok = False
             (kept if ok else changed).append(it)
@@ -1292,6 +1341,7 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
     target_media_id = (target_media or {}).get('media_id', '')
     target_media_name = (target_media or {}).get('media_name', '')
     target_media_mount = (target_media or {}).get('mount_path', '')
+    target_media_dev = (target_media or {}).get('dev')
     target_owner_key = f'media:{target_media_id}' if target_media_id else ''
 
     batch = _TransferBatch(
@@ -1301,6 +1351,7 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
             'owner_id': target_media_id,
             'owner_name': target_media_name,
         } if target_owner_key else None,
+        target_dev=target_media_dev,
     )
 
     try:
@@ -1308,6 +1359,7 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
             _update_task(task_id, status='cancelled')
             return
 
+        _check_target_mounted(target_media_mount, target_media_dev)
         _makedirs(target_path, durable=(mode == 'move'))
 
         for file_info in files_to_backup:
@@ -1316,6 +1368,7 @@ def perform_folder_backup(task_id, files_to_backup, target_path, log, snapshot_o
                 batch.flush()
                 _update_task(task_id, status='cancelled')
                 return
+            _check_target_mounted(target_media_mount, target_media_dev)
 
             item_owner = file_info.get('_source_owner') or source_owner
             item_owner_key = item_owner.get('owner_key', source_owner_key)

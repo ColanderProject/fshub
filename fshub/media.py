@@ -969,18 +969,28 @@ def get_portable_mount_paths(exclude_mount=None):
     """
     if not any(has_portable_binding(m) for m in load_registered_media()):
         return []
-    registered, _detected = get_online_media_status()
+    registered, detected = get_online_media_status()
     exclude_norm = (
         os.path.normcase(os.path.realpath(exclude_mount)).rstrip(os.sep) or os.sep
         if exclude_mount else None
     )
+    candidates = [
+        item['mount_path'] for item in registered
+        if item.get('portable', True) and item.get('online') and item.get('mount_path')
+    ]
+    # Volumes claiming a registered medium are media, not host storage, even
+    # when several claim it (original + clone) and it is therefore not resolved.
+    bound_ids = {m['media_id'] for m in registered if has_portable_binding(m)}
+    candidates += [
+        v['mount_path'] for v in detected
+        if v.get('registered_media_id') in bound_ids and v.get('mount_path')
+    ]
     mounts = set()
-    for item in registered:
-        if item.get('portable', True) and item.get('online') and item.get('mount_path'):
-            mp = os.path.realpath(item['mount_path'])
-            if exclude_norm and (os.path.normcase(mp).rstrip(os.sep) or os.sep) == exclude_norm:
-                continue
-            mounts.add(mp)
+    for mount in candidates:
+        mp = os.path.realpath(mount)
+        if exclude_norm and (os.path.normcase(mp).rstrip(os.sep) or os.sep) == exclude_norm:
+            continue
+        mounts.add(mp)
     return sorted(mounts)
 
 
@@ -1008,8 +1018,11 @@ def from_media_relative_path(mount_root, rel_path):
     if os.sep == '\\':
         raw = raw.replace('\\', '/')
     parts = [p for p in raw.split('/') if p and p != '.']
-    if any(p == '..' for p in parts):
+    # '..' escapes upwards; on Windows a drive-qualified component such as 'C:'
+    # makes os.path.join switch drives.
+    if any(p == '..' or (os.name == 'nt' and ':' in p) for p in parts):
         raise ValueError(f'Invalid media relative path: {rel_path!r}')
+    root = os.path.realpath(mount_root)
     if not parts:
-        return os.path.realpath(mount_root)
-    return os.path.join(os.path.realpath(mount_root), *parts)
+        return root
+    return os.path.join(root, *parts)
