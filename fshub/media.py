@@ -703,6 +703,7 @@ def get_online_media_status():
     detected = detect_mounted_volumes()
 
     online_by_id = {}
+    candidates = {}
     detected_out = []
     for vol in detected:
         reg, method, warning = _match_volume_to_registry(vol, registry)
@@ -712,7 +713,7 @@ def get_online_media_status():
             v['registered_name'] = reg.get('name', '')
             v['match_method'] = method
             v['warning'] = warning
-            online_by_id.setdefault(reg['media_id'], {
+            candidates.setdefault(reg['media_id'], []).append({
                 'mount_path': vol['mount_path'],
                 'match_method': method,
                 'warning': warning,
@@ -726,11 +727,28 @@ def get_online_media_status():
             v['warning'] = ''
         detected_out.append(v)
 
+    # Several mounted volumes claiming one medium (e.g. the original and a clone
+    # with the same anchor/fingerprint): never pick one silently, because scans,
+    # hashing and moves would then act on an arbitrary disk.
+    ambiguous = {}
+    for mid, claims in candidates.items():
+        if len(claims) == 1:
+            online_by_id[mid] = claims[0]
+        else:
+            mounts = ', '.join(c['mount_path'] for c in claims)
+            ambiguous[mid] = (
+                f'Several mounted volumes claim this medium ({mounts}), e.g. a clone. '
+                f'Unplug all but one; scans and transfers are refused until then.'
+            )
+    for v in detected_out:
+        if v['registered_media_id'] in ambiguous:
+            v['warning'] = ambiguous[v['registered_media_id']]
+
     # Also check registered media whose mount_path is a non-block directory
     # (e.g. user-registered folder/NAS or temp dir in tests) via last_seen_mount.
     for reg in registry:
         mid = reg['media_id']
-        if mid in online_by_id:
+        if mid in online_by_id or mid in ambiguous:
             continue
         last_mount = reg.get('last_seen_mount') or ''
         if last_mount and os.path.isdir(last_mount):
@@ -755,7 +773,7 @@ def get_online_media_status():
         item['online'] = live is not None
         item['mount_path'] = live['mount_path'] if live else ''
         item['match_method'] = live['match_method'] if live else ''
-        item['warning'] = live['warning'] if live else ''
+        item['warning'] = live['warning'] if live else ambiguous.get(reg['media_id'], '')
         if live:
             item['free_bytes'] = live['free_bytes']
         registered_out.append(item)

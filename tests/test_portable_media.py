@@ -1300,3 +1300,155 @@ def test_host_scans_only_skip_registered_portable_media(client, tmp_path, monkey
     calls.clear()
     assert media_mod.get_portable_mount_paths() == [os.path.realpath(str(usb))]
     assert calls  # detection runs once bound media exist
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='directory junctions are Windows-only')
+def test_explicit_folder_move_does_not_follow_junctions(client, tmp_path):
+    """A junction inside a moved folder must not drag in (and delete) files outside it."""
+    import _winapi
+
+    outside = tmp_path / 'outside_tree'
+    outside.mkdir()
+    (outside / 'keep.bin').write_bytes(b'not selected')
+    src = tmp_path / 'junction_src'
+    src.mkdir()
+    (src / 'mine.bin').write_bytes(b'selected')
+    _winapi.CreateJunction(str(outside), str(src / 'link'))
+
+    resp = client.post('/api/v1/transfer', json={
+        'paths': [str(src)], 'target_path': str(tmp_path / 'junction_target'), 'mode': 'move',
+    })
+    assert resp.status_code == 200
+    st = _wait_for_backup(client, resp.get_json()['task_id'])
+    assert st['status'] == 'completed'
+    assert st['removed_source_files'] == 1
+    assert (outside / 'keep.bin').read_bytes() == b'not selected'
+    assert not (src / 'mine.bin').exists()
+
+
+def test_plain_target_path_inside_registered_media_is_bound_to_it(client, tmp_path):
+    """Copying to A by its mount path, then moving A's copy to B, leaves one location."""
+    src = tmp_path / 'bind_target_src'
+    src.mkdir()
+    payload = b'bound by path'
+    (src / 'b.bin').write_bytes(payload)
+    file_hash = hashlib.sha256(payload).hexdigest()
+    usb_a, id_a = _register_usb(client, tmp_path, 'PathBoundA')
+    _usb_b, id_b = _register_usb(client, tmp_path, 'PathBoundB')
+
+    dry = client.post('/api/v1/transfer', json={
+        'paths': [str(src / 'b.bin')], 'target_path': str(usb_a / 'sub'), 'dry_run': True,
+    })
+    assert dry.get_json()['target_media_id'] == id_a
+    cp = client.post('/api/v1/transfer', json={
+        'paths': [str(src / 'b.bin')], 'target_path': str(usb_a / 'sub'), 'mode': 'copy',
+    })
+    assert _wait_for_backup(client, cp.get_json()['task_id'])['status'] == 'completed'
+
+    snap_a = run_scan_to_snapshot(str(usb_a), media_id=id_a)['result_file']
+    mv = client.post('/api/v1/transfer', json={
+        'snapshot_filename': snap_a, 'target_media_id': id_b, 'mode': 'move',
+    })
+    assert _wait_for_backup(client, mv.get_json()['task_id'])['status'] == 'completed'
+
+    rep = index_db.query_hash_replicas(file_hash)
+    assert rep['backup_copies'] == []
+    assert rep['location_count'] == 1
+    assert rep['ledger_copies'][0]['media_id'] == id_b
+
+
+def test_case_variant_sources_are_rejected_as_duplicate_destinations(client, tmp_path):
+    """A.bin and a.bin are one file on FAT/exFAT targets, even from a case-sensitive source."""
+    usb_a, _ = _register_usb(client, tmp_path, 'CaseA')
+    usb_b, _ = _register_usb(client, tmp_path, 'CaseB')
+    (usb_a / 'Report.bin').write_bytes(b'upper')
+    (usb_b / 'report.bin').write_bytes(b'lower')
+
+    resp = client.post('/api/v1/transfer', json={
+        'paths': [str(usb_a / 'Report.bin'), str(usb_b / 'report.bin')],
+        'target_path': str(tmp_path / 'case_target'), 'mode': 'move',
+    })
+    assert resp.status_code == 400
+    assert 'Duplicate destination' in resp.get_json()['error']
+
+
+def test_destination_replaced_during_removal_recording_is_retracted(client, tmp_path, monkeypatch):
+    """The last check before unlinking also retracts our addition for a replaced destination."""
+    import fshub.api.backup as backup_module
+
+    src_dir = tmp_path / 'late_clobber_src'
+    src_dir.mkdir()
+    (src_dir / 'a.bin').write_bytes(b'a' * 40)
+    _usb, media_id = _register_usb(client, tmp_path, 'LateClobberUSB')
+    monkeypatch.setattr(backup_module, 'METADATA_BATCH_SECONDS', 3600)
+
+    real_append = index_db.append_ledger_events
+    dests = []
+
+    def spy(owner_key, events, durable=False):
+        if events[0]['action'] == 'add':
+            dests.append(events[0]['path'])
+        result = real_append(owner_key, events, durable=durable)
+        if events[0]['action'] == 'remove' and events[0]['path'].endswith('a.bin') and dests:
+            dest = os.path.join(str(_usb), *dests[0].strip('/').split('/'))
+            with open(dest + '.x', 'wb') as f:
+                f.write(b'replaced late')
+            os.replace(dest + '.x', dest)
+        return result
+
+    monkeypatch.setattr(index_db, 'append_ledger_events', spy)
+    resp = client.post('/api/v1/transfer', json={
+        'paths': [str(src_dir)], 'target_media_id': media_id, 'mode': 'move',
+    })
+    st = _wait_for_backup(client, resp.get_json()['task_id'])
+    assert st['failed_files'] == 1
+    assert (src_dir / 'a.bin').exists()
+    assert index_db.query_hash_replicas(hashlib.sha256(b'a' * 40).hexdigest())['location_count'] == 0
+
+
+def test_restored_file_stays_in_retirement_analysis(client, tmp_path):
+    """A file moved away and restored with identical content is still analysed (and backed up)."""
+    import shutil
+
+    src = tmp_path / 'restore_src'
+    src.mkdir()
+    (src / 'r.bin').write_bytes(b'restore me')
+    _usb, media_id = _register_usb(client, tmp_path, 'RestoreUSB')
+    snap = run_scan_to_snapshot(str(src))['result_file']
+    h = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap})
+    assert _wait_for_hash(client, h.get_json()['task_id'])['status'] == 'completed'
+
+    mv = client.post('/api/v1/transfer', json={
+        'snapshot_filename': snap, 'target_media_id': media_id, 'mode': 'move',
+    })
+    assert _wait_for_backup(client, mv.get_json()['task_id'])['status'] == 'completed'
+    moved = next(_usb.rglob('r.bin'))
+    shutil.copy2(moved, src / 'r.bin')  # restore identical bytes and mtime
+
+    snap2 = run_scan_to_snapshot(str(src))['result_file']
+    h2 = client.post('/api/v1/hash/calculate', json={'snapshot_filename': snap2})
+    assert _wait_for_hash(client, h2.get_json()['task_id'])['status'] == 'completed'
+    audit = index_db.analyze_retirement(snap2)
+    assert audit['summary']['total_files'] == 1
+
+
+def test_media_claimed_by_two_mounted_volumes_is_not_resolved(client, tmp_path, monkeypatch):
+    """Original + clone mounted together: refuse to pick one for scans and transfers."""
+    usb, media_id = _register_usb(client, tmp_path, 'CloneUSB')
+    clone = tmp_path / 'clone_usb'
+    clone.mkdir()
+    marker = media_mod.read_media_marker(str(usb))
+
+    def fake_detect():
+        return [
+            {'mount_path': str(usb), 'marker': marker, 'volume_fingerprint': ''},
+            {'mount_path': str(clone), 'marker': marker, 'volume_fingerprint': ''},
+        ]
+
+    monkeypatch.setattr(media_mod, 'detect_mounted_volumes', fake_detect)
+    assert media_mod.resolve_media_mount_path(media_id) is None
+    registered, detected = media_mod.get_online_media_status()
+    item = next(m for m in registered if m['media_id'] == media_id)
+    assert item['online'] is False
+    assert 'Several mounted volumes' in item['warning']
+    assert all('Several mounted volumes' in v['warning'] for v in detected)

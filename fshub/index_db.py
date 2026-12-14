@@ -2583,9 +2583,11 @@ def analyze_retirement(snapshot_filename, filter_in=None, filter_out=None,
 
         for r in rows:
             fp = r['full_path']
-            # Files fshub has since moved away are no longer on this location.
-            if view.is_removed(source_owner_key, fp, r['size'], r['file_hash'], r['mtime']):
-                continue
+            # Removals only lower *replica counts* elsewhere. They never drop rows
+            # from this list: a file restored to its old path with identical content
+            # would otherwise be omitted here and from skip_existing_replicas backups.
+            # A file that really was moved away is listed as redundant (its content
+            # now lives at the destination), which is harmless.
             if filter_out and item_matches_groups(fp, 'f', rules_by_group, filter_out):
                 continue
             if filter_in and not item_matches_groups(fp, 'f', rules_by_group, filter_in):

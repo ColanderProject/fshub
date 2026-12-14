@@ -15,6 +15,7 @@ from flask import Blueprint, jsonify
 
 from .. import index_db, media as media_mod
 from ..config import get_config
+from ..scanning import is_reparse_path
 from ..utils import (
     UnsafePathError,
     encode_name_component,
@@ -310,42 +311,53 @@ def _is_media_anchor_path(path, snapshot_os):
     return path.rstrip(sep).rsplit(sep, 1)[-1] == media_mod.MARKER_FILENAME
 
 
+def _online_media_mounts():
+    """Online registered portable media as ``(norm_mount, real_mount, record)``, longest first."""
+    if not any(media_mod.has_portable_binding(m) for m in media_mod.load_registered_media()):
+        return []  # nothing can be online; skip the slow volume detection
+    try:
+        registered, _ = media_mod.get_online_media_status()
+    except Exception:  # noqa: BLE001
+        return []
+    mounts = []
+    for m in registered:
+        if m.get('portable', True) and m.get('online') and m.get('mount_path'):
+            mp = os.path.realpath(m['mount_path'])
+            mounts.append((os.path.normcase(mp).rstrip(os.sep) or os.sep, mp, m))
+    # Longest mount prefix first for nested mounts
+    mounts.sort(key=lambda item: len(item[1]), reverse=True)
+    return mounts
+
+
+def _media_containing(real_path, online_media):
+    """Return ``(record, real_mount)`` of the online medium holding ``real_path``, or None."""
+    norm = os.path.normcase(real_path)
+    for norm_mp, raw_mp, m in online_media:
+        if norm == norm_mp or norm.startswith(norm_mp.rstrip(os.sep) + os.sep):
+            return m, raw_mp
+    return None
+
+
 def _resolve_explicit_paths(paths, snapshot_os, local_owner):
     """Expand explicit file/directory paths on the local filesystem into file_info dicts.
 
     Skips reserved ``.fshub_media.json`` anchor files and resolves per-file
     storage ownership when a path lives inside an online registered portable medium.
     """
-    online_media = []
-    try:
-        registered, _ = media_mod.get_online_media_status()
-        for m in registered:
-            if m.get('portable', True) and m.get('online') and m.get('mount_path'):
-                mp = os.path.realpath(m['mount_path'])
-                online_media.append((
-                    len(mp),
-                    os.path.normcase(mp).rstrip(os.sep) or os.sep,
-                    mp,
-                    m,
-                ))
-        # Longest mount prefix first for nested mounts
-        online_media.sort(key=lambda item: item[0], reverse=True)
-    except Exception:  # noqa: BLE001
-        online_media = []
+    online_media = _online_media_mounts()
 
     def _owner_for_path(real_file):
-        norm_file = os.path.normcase(real_file)
-        for _len, norm_mp, raw_mp, m in online_media:
-            prefix = norm_mp.rstrip(os.sep) + os.sep
-            if norm_file.startswith(prefix):
-                rel = media_mod.to_media_relative_path(raw_mp, real_file)
-                return {
-                    'owner_key': f"media:{m['media_id']}",
-                    'hash_owner_key': f"media:{m['media_id']}",
-                    'owner_type': 'media',
-                    'owner_id': m['media_id'],
-                    'owner_name': m.get('name') or m['media_id'],
-                }, rel, 'Portable'
+        hit = _media_containing(real_file, online_media)
+        if hit:
+            m, raw_mp = hit
+            rel = media_mod.to_media_relative_path(raw_mp, real_file)
+            return {
+                'owner_key': f"media:{m['media_id']}",
+                'hash_owner_key': f"media:{m['media_id']}",
+                'owner_type': 'media',
+                'owner_id': m['media_id'],
+                'owner_name': m.get('name') or m['media_id'],
+            }, rel, 'Portable'
         return local_owner, real_file, snapshot_os
 
     selected = []
@@ -380,16 +392,17 @@ def _resolve_explicit_paths(paths, snapshot_os, local_owner):
         p = os.path.abspath(raw)
         if not os.path.exists(p):
             raise ValueError(f'Source path does not exist: {raw}')
-        if os.path.islink(p):
-            raise ValueError(f'Refusing to transfer symlink directly: {raw}')
+        if is_reparse_path(p):
+            raise ValueError(f'Refusing to transfer a symlink or junction directly: {raw}')
         if os.path.isfile(p):
             _add_file(p)
         elif os.path.isdir(p):
             for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
-                # Do not traverse symlinked subdirectories
+                # Never leave the selected tree: os.walk(followlinks=False) still
+                # descends into Windows directory junctions.
                 dirnames[:] = sorted(
                     d for d in dirnames
-                    if not os.path.islink(os.path.join(dirpath, d))
+                    if not is_reparse_path(os.path.join(dirpath, d))
                 )
                 for fname in sorted(filenames):
                     fp = os.path.join(dirpath, fname)
@@ -448,6 +461,12 @@ def _resolve_target(data):
             return None, ({'error': 'target_path must be a non-empty string'}, 400)
         if not os.path.isabs(target_path):
             return None, ({'error': 'target_path must be an absolute path'}, 400)
+        # A plain path inside an online registered medium *is* that medium:
+        # record it as such, or later moves off the medium cannot retire it.
+        hit = _media_containing(os.path.realpath(target_path), _online_media_mounts())
+        if hit:
+            target_media, target_media_mount = hit
+            target_media_id = target_media['media_id']
 
     if os.path.exists(target_path) and not os.path.isdir(target_path):
         return None, ({'error': 'target_path must be a directory'}, 400)
@@ -611,18 +630,23 @@ def _prepare_backup(data, backup_type):
     # Also reject two selected files mapping to one destination (e.g. A/foo.bin
     # and B/foo.bin on two portable media): the second would silently replace
     # the first, and in move mode both sources would be deleted.
+    # Keys are case-folded: the target may be case-insensitive (FAT/exFAT/NTFS)
+    # even when the source is not, so A.bin and a.bin would be one file there.
+    # On a case-sensitive target this only rejects a rare transfer, never loses data.
     dest_keys = []
     if backup_type == 'folder':
-        src_set = {os.path.normcase(os.path.realpath(f['full_path'])) for f in files_to_backup}
+        src_set = {
+            os.path.normcase(os.path.realpath(f['full_path'])).casefold() for f in files_to_backup
+        }
         dest_owner = {}
         for f in files_to_backup:
-            src_real = os.path.normcase(os.path.realpath(f['full_path']))
+            src_real = os.path.normcase(os.path.realpath(f['full_path'])).casefold()
             logical = f.get('_snap_path') or f['full_path']
             item_os = f.get('_snapshot_os') or snapshot_os
             rel = snapshot_relative_path(logical, item_os)
             dest_real = os.path.normcase(
                 os.path.realpath(os.path.join(target_info['target_path'], *rel.split('/')))
-            )
+            ).casefold()
             if dest_real in src_set and dest_real != src_real:
                 return None, ({
                     'error': (
@@ -1224,10 +1248,13 @@ class _TransferBatch:
 
         # 3. Unlink, re-verifying immediately before each unlink.
         completed = []
+        replaced = []
         for it in recorded:
             try:
                 blocker = self._removal_blocker(it)
                 if blocker:
+                    if blocker.startswith('Destination'):
+                        replaced.append(it)
                     raise OSError(blocker)
                 os.unlink(it['source_path'])
             except OSError as rm_err:
@@ -1237,6 +1264,7 @@ class _TransferBatch:
                         file_hash=it['file_hash'], dest_rel_path=it['dest_rel_path'])
                 continue
             completed.append(it)
+        self._retract_additions(replaced)
 
         if not completed:
             return

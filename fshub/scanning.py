@@ -50,6 +50,27 @@ def _stat_entry(entry):
     return entry.stat(follow_symlinks=False)
 
 
+def is_reparse_path(path):
+    """Path-based twin of ``_is_reparse_dir``: symlinks and Windows directory junctions.
+
+    ``os.walk(followlinks=False)`` still descends into junctions on Windows.
+    """
+    try:
+        if os.path.islink(path):
+            return True
+    except OSError:
+        return True
+    if platform.system() == 'Windows':
+        is_junction = getattr(os.path, 'isjunction', None)
+        try:
+            if is_junction is not None:
+                return is_junction(path)
+            return getattr(os.lstat(path), 'st_reparse_tag', 0) == _IO_REPARSE_TAG_MOUNT_POINT
+        except OSError:
+            return True
+    return False
+
+
 def _is_reparse_dir(entry):
     """True for symlinks / Windows directory junctions (not OneDrive cloud roots)."""
     try:
